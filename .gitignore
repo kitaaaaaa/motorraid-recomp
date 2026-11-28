@@ -1,0 +1,9 @@
+# Whitelist: no ROM data, dumps or generated code ever.
+*
+!.gitignore
+!README.md
+!src/
+!src/**
+!tools/
+!tools/*.py
+!CMakeLists.txt

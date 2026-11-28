@@ -1,0 +1,428 @@
+"""Static recompiler: Motor Raid i960 code -> C.
+
+usage: python tools/i960recomp.py <code.bin> <out_dir> [extra_entries.txt]
+
+Writes out_dir/i960_NN.c (functions) and out_dir/i960_table.c (address -> function for dispatch).
+Semantics follow MAME's i960 core; see src/cpu/i960.h for the runtime model.
+"""
+import os, struct, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from i960discover import Image, discover, load_extra
+
+FUNCS_PER_FILE = 120
+
+
+def sx(v, bits):
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v & (1 << (bits - 1)) else v
+
+
+def R(n):
+    return 'c->r[%d]' % n
+
+
+class FuncEmitter:
+    def __init__(self, img, entry, fn):
+        self.img, self.entry, self.fn = img, entry, fn
+        self.insns = set(fn['insns'])
+        self.out = []
+        self.unhandled = []
+
+    def w(self, a):
+        return self.img.word(a)
+
+    # ---------- operand helpers ----------
+    def ea(self, a, w):
+        """C expression for a MEM-format effective address, and instruction length."""
+        abase = (w >> 14) & 31
+        if not (w >> 12) & 1:
+            off = w & 0xfff
+            return ('0x%xu' % off if not (w >> 13) & 1 else '(%s + 0x%xu)' % (R(abase), off)), 4
+        mode, scale, idx = (w >> 10) & 15, (w >> 7) & 7, w & 31
+        d = self.w(a + 4) if mode in (5, 12, 13, 14, 15) else 0
+        if mode == 4:
+            return R(abase), 4
+        if mode == 5:
+            return '0x%xu' % ((a + 8 + d) & 0xffffffff), 8
+        if mode == 7:
+            return '(%s + (%s << %d))' % (R(abase), R(idx), scale), 4
+        if mode == 12:
+            return '0x%xu' % d, 8
+        if mode == 13:
+            return '(%s + 0x%xu)' % (R(abase), d), 8
+        if mode == 14:
+            return '(0x%xu + (%s << %d))' % (d, R(idx), scale), 8
+        if mode == 15:
+            return '(0x%xu + %s + (%s << %d))' % (d, R(abase), R(idx), scale), 8
+        return None, 4
+
+    @staticmethod
+    def src1(w):
+        return '%du' % (w & 31) if (w >> 11) & 1 else R(w & 31)
+
+    @staticmethod
+    def src2(w):
+        return '%du' % ((w >> 14) & 31) if (w >> 12) & 1 else R((w >> 14) & 31)
+
+    @staticmethod
+    def dst(w):
+        return R((w >> 19) & 31)
+
+    def f1(self, w, pair=False):
+        if (w >> 11) & 1:
+            i = w & 31
+            return 'c->fp[%d]' % i if i < 4 else ('1.0' if i == 0x16 else '0.0')
+        return 'gd(c, %d)' % (w & 0x1e) if pair else '(double)u2f(%s)' % R(w & 31)
+
+    def f2(self, w, pair=False):
+        if (w >> 12) & 1:
+            i = (w >> 14) & 31
+            return 'c->fp[%d]' % i if i < 4 else ('1.0' if i == 0x16 else '0.0')
+        return 'gd(c, %d)' % ((w >> 14) & 0x1e) if pair else '(double)u2f(%s)' % R((w >> 14) & 31)
+
+    def fset(self, a, w, val, pair=False):
+        if not (w >> 13) & 1:
+            if pair:
+                return 'sd(c, %d, %s);' % ((w >> 19) & 0x1e, val)
+            return '%s = f2u((float)(%s));' % (self.dst(w), val)
+        if not (w & 0x00e00000):
+            return 'c->fp[%d] = %s;' % ((w >> 19) & 3, val)
+        return 'i960_fatal(c, 0x%x, "fp set to literal");' % a
+
+    def iset(self, a, w, val):
+        if (w >> 13) & 1:
+            return 'i960_fatal(c, 0x%x, "set on literal");' % a
+        return '%s = %s;' % (self.dst(w), val)
+
+    # ---------- control helpers ----------
+    def goto(self, a, t):
+        if t not in self.insns:
+            return 'c->ip = 0x%xu; return;' % t
+        if t <= a:
+            return 'I960_POLL(c, 0x%xu); goto L_%x;' % (t, t)
+        return 'goto L_%x;' % t
+
+    def after_call(self, ret):
+        return 'if (c->ip != 0x%xu) return;' % ret
+
+    # ---------- one instruction ----------
+    def insn(self, a):
+        w = self.w(a)
+        op = w >> 24
+        L = []
+        E = L.append
+        if op < 0x20:  # CTRL
+            t = (a + sx(w & 0xfffffc, 24)) & 0xfffffffc
+            if op == 0x08:
+                E(self.goto(a, t))
+            elif op == 0x09:
+                E('c->cycles += 9; i960_call(c, 0x%xu, 0x%xu); %s' % (t, a + 4, self.after_call(a + 4)))
+            elif op == 0x0a:
+                E('c->cycles += 7; i960_ret(c); return;')
+            elif op == 0x0b:
+                E('c->cycles += 5; c->r[30] = 0x%xu; c->ip = 0x%xu; i960_run_fn(c); %s' % (a + 4, t, self.after_call(a + 4)))
+            elif op == 0x10:
+                E('if (!(c->ac & 7)) { %s }' % self.goto(a, t))
+            elif 0x11 <= op <= 0x17:
+                E('if (c->ac & %d) { %s }' % (op & 7, self.goto(a, t)))
+            else:
+                E('i960_fatal(c, 0x%x, "fault instruction");' % a)
+            return 4, L
+        if op < 0x40:  # COBR
+            m1 = (w >> 13) & 1
+            s1 = '%du' % ((w >> 19) & 31) if m1 else R((w >> 19) & 31)
+            s2 = R((w >> 14) & 31)
+            t = (a + sx(w & 0x1ffc, 13)) & 0xfffffffc
+            if op < 0x28:
+                if op == 0x20:
+                    E('%s = !(c->ac & 7);' % R((w >> 19) & 31))
+                else:
+                    E('%s = (c->ac & %d) ? 1 : 0;' % (R((w >> 19) & 31), op & 7))
+                return 4, L
+            E('c->cycles += 3;')
+            if op in (0x30, 0x37):
+                test = '!' if op == 0x30 else ''
+                E('if (%s(%s & (1u << (%s & 31)))) { c->ac = (c->ac & ~7u) | 2; %s } else c->ac &= ~7u;'
+                  % (test, s2, s1, self.goto(a, t)))
+                return 4, L
+            if 0x31 <= op <= 0x36:
+                E('cmpu(c, %s, %s);' % (s1, s2))
+            elif 0x38 <= op <= 0x3f:
+                E('cmps(c, %s, %s);' % (s1, s2))
+            else:
+                self.unhandled.append((a, 'cobr %02x' % op)); E('i960_fatal(c, 0x%x, "cobr");' % a); return 4, L
+            mask = op & 7
+            if mask == 0:
+                E('if (!(c->ac & 7)) { %s }' % self.goto(a, t))
+            else:
+                E('if (c->ac & %d) { %s }' % (mask, self.goto(a, t)))
+            return 4, L
+        if op >= 0x80:  # MEM
+            ea, ln = self.ea(a, w)
+            if ea is None:
+                E('i960_fatal(c, 0x%x, "bad MEMB mode");' % a); return 4, L
+            ret = a + ln
+            d = (w >> 19) & 31
+            E('c->cycles += 3;')
+            if op == 0x80: E('%s = rd8(c, %s);' % (R(d), ea))
+            elif op == 0xc0: E('%s = (uint32_t)(int8_t)rd8(c, %s);' % (R(d), ea))
+            elif op == 0x88: E('%s = rd16(c, %s);' % (R(d), ea))
+            elif op == 0xc8: E('%s = (uint32_t)(int16_t)rd16(c, %s);' % (R(d), ea))
+            elif op == 0x90: E('%s = rd32(c, %s);' % (R(d), ea))
+            elif op in (0x82, 0xc2): E('wr8(c, %s, %s);' % (ea, R(d)))
+            elif op in (0x8a, 0xca): E('wr16(c, %s, %s);' % (ea, R(d)))
+            elif op == 0x92: E('wr32(c, %s, %s);' % (ea, R(d)))
+            elif op == 0x8c: E('%s = %s;' % (R(d), ea))
+            elif op in (0x98, 0xa0, 0xb0):
+                n, base = {0x98: (2, d & 0x1e), 0xa0: (3, d & 0x1c), 0xb0: (4, d & 0x1c)}[op]
+                E('{ uint32_t ea = %s; %s }' % (ea, ' '.join('%s = rd32(c, burst_addr(c, ea, %d));' % (R(base + i), i) for i in range(n))))
+            elif op in (0x9a, 0xa2, 0xb2):
+                n, base = {0x9a: (2, d & 0x1e), 0xa2: (3, d & 0x1c), 0xb2: (4, d & 0x1c)}[op]
+                E('{ uint32_t ea = %s; %s }' % (ea, ' '.join('wr32(c, burst_addr(c, ea, %d), %s);' % (i, R(base + i)) for i in range(n))))
+            elif op == 0x84:
+                tab = self.fn['tables'].get(a)
+                if tab:
+                    cases = ' '.join('case 0x%xu: goto L_%x;' % (t, t) for t in sorted(set(tab[1])) if t in self.insns)
+                    E('{ uint32_t t = %s; I960_POLL(c, t); switch (t) { %s default: c->ip = t; return; } }' % (ea, cases))
+                else:
+                    E('c->ip = %s; return;' % ea)
+            elif op == 0x85:
+                E('{ uint32_t t = %s; %s = 0x%xu; c->ip = t; i960_run_fn(c); } %s' % (ea, R(d), ret, self.after_call(ret)))
+            elif op == 0x86:
+                E('c->cycles += 6; i960_call(c, %s, 0x%xu); %s' % (ea, ret, self.after_call(ret)))
+            else:
+                self.unhandled.append((a, 'mem %02x' % op)); E('i960_fatal(c, 0x%x, "mem op");' % a)
+            return ln, L
+        return 4, self.reg(a, w)
+
+    def reg(self, a, w):
+        op = w >> 24
+        x = (w >> 7) & 15
+        key = (op << 4) | x
+        s1, s2 = self.src1(w), self.src2(w)
+        L = []
+        E = L.append
+        I = lambda v: E(self.iset(a, w, v))
+        simple = {
+            0x580: 't2 ^ (1u << (t1 & 31))', 0x581: 't2 & t1', 0x582: 't2 & ~t1', 0x583: 't2 | (1u << (t1 & 31))',
+            0x584: '~t2 & t1', 0x586: 't2 ^ t1', 0x587: 't2 | t1', 0x588: '~t2 & ~t1', 0x589: '~(t2 ^ t1)',
+            0x58b: 't2 | ~t1', 0x58c: 't2 & ~(1u << (t1 & 31))', 0x58d: '~t2 | t1', 0x58e: '~t2 | ~t1',
+            0x58f: '(c->ac & 2) ? (t2 | (1u << (t1 & 31))) : (t2 & ~(1u << (t1 & 31)))',
+            0x590: 't2 + t1', 0x591: 't2 + t1', 0x592: 't2 - t1', 0x593: 't2 - t1',
+            0x598: 't1 >= 32 ? 0 : t2 >> t1', 0x59a: 'shrdi(t2, t1)',
+            0x59b: 't1 >= 32 ? ((int32_t)t2 < 0 ? 0xffffffffu : 0) : (uint32_t)((int32_t)t2 >> t1)',
+            0x59c: 't1 >= 32 ? 0 : t2 << t1', 0x59d: 'rotl32(t2, t1 & 31)', 0x59e: 't1 >= 32 ? 0 : t2 << t1',
+            0x701: 't2 * t1', 0x708: 't1 ? t2 % t1 : 0', 0x70b: 't1 ? t2 / t1 : 0',
+            0x741: '(uint32_t)((int32_t)t2 * (int32_t)t1)', 0x748: 'remi(t2, t1)', 0x749: 'modi(t2, t1)',
+            0x74b: 'divi(t2, t1)',
+        }
+        if key in simple:
+            E('{ uint32_t t1 = %s, t2 = %s; %s }' % (s1, s2, self.iset(a, w, simple[key])))
+            return L
+        if key == 0x58a:
+            I('~%s' % s1); return L
+        if key in (0x5a0, 0x5a1):
+            E('%s(c, %s, %s);' % ('cmpu' if key == 0x5a0 else 'cmps', s1, s2)); return L
+        if key in (0x5a2, 0x5a3):
+            E('if (!(c->ac & 4)) concmp%s(c, %s, %s);' % ('u' if key == 0x5a2 else 's', s1, s2)); return L
+        if key in (0x5a4, 0x5a5, 0x5a6, 0x5a7):
+            f = 'cmpu' if key in (0x5a4, 0x5a6) else 'cmps'
+            E('{ uint32_t t1 = %s, t2 = %s; %s(c, t1, t2); %s }' % (s1, s2, f, self.iset(a, w, 't2 %s 1' % ('+' if key in (0x5a4, 0x5a5) else '-'))))
+            return L
+        if key == 0x5ac:
+            E('c->ac = (c->ac & ~7u) | (scanbyte(%s, %s) ? 2 : 0);' % (s1, s2)); return L
+        if key == 0x5ae:
+            E('c->ac = (c->ac & ~7u) | ((%s & (1u << (%s & 31))) ? 2 : 0);' % (s2, s1)); return L
+        if key == 0x5b0:
+            E('{ uint32_t t1 = %s, t2 = %s; uint64_t res = (uint64_t)t2 + t1 + ((c->ac >> 1) & 1); %s '
+              'c->ac &= ~3u; c->ac |= (res >> 32) & 1 ? 2 : 0; c->ac |= (((uint32_t)res ^ t1) & ((uint32_t)res ^ t2) & 0x80000000u) ? 1 : 0; }'
+              % (s1, s2, self.iset(a, w, '(uint32_t)res'))); return L
+        if key == 0x5b2:
+            E('{ uint32_t t1 = %s, t2 = %s; uint64_t res = (uint64_t)t2 + (uint32_t)~t1 + ((c->ac >> 1) & 1); %s '
+              'c->ac &= ~7u; c->ac |= (res >> 32) & 1 ? 2 : 0; c->ac |= ((t2 ^ t1) & (t2 ^ (uint32_t)res) & 0x80000000u) ? 1 : 0; }'
+              % (s1, s2, self.iset(a, w, '(uint32_t)res'))); return L
+        if key in (0x5cc, 0x5dc, 0x5ec, 0x5fc):
+            n = {0x5cc: 1, 0x5dc: 2, 0x5ec: 3, 0x5fc: 4}[key]
+            if n == 1:
+                I(s1); return L
+            d = (w >> 19) & (0x1e if n == 2 else 0x1c)
+            if (w >> 11) & 1:
+                E(' '.join('%s = %du;' % (R(d + i), w & 31) for i in range(n)))
+            else:
+                s = w & 31
+                E('{ uint32_t %s; %s }' % (', '.join('v%d = %s' % (i, R(s + i)) for i in range(n)),
+                                          ' '.join('%s = v%d;' % (R(d + i), i) for i in range(n))))
+            return L
+        if key == 0x600:
+            E('i960_synmov(c, %s, %s);' % (s1, s2)); return L
+        if key == 0x602:
+            E('if (i960_synmovq(c, %s, %s)) return;' % (s1, s2)); return L
+        if key in (0x640, 0x641):
+            E('{ uint32_t t1 = %s, res = 0xffffffffu; c->ac &= ~7u; for (int i = 31; i >= 0; i--) if (%s(t1 & (1u << i))) { c->ac |= 2; res = (uint32_t)i; break; } %s }'
+              % (s1, '!' if key == 0x640 else '', self.iset(a, w, 'res'))); return L
+        if key == 0x644:
+            E('{ uint32_t t1 = %s; %s c->ac &= 0xfff8u; if ((t1 & 0xff) < 0x30 || (t1 & 0xff) > 0x39) c->ac |= 2; }' % (s1, self.iset(a, w, 't1'))); return L
+        if key == 0x645:
+            E('{ uint32_t t1 = %s, t2 = %s, old = c->ac; c->ac = (c->ac & ~t1) | (t2 & t1); %s }' % (s1, s2, self.iset(a, w, 'old'))); return L
+        if key == 0x655:
+            E('{ uint32_t t2 = %s; %s }' % (s2, self.iset(a, w, 'i960_modpc(c, t2, %s)' % self.dst(w)))); return L
+        if key == 0x660:
+            E('i960_calls(c, %s, 0x%xu); %s' % (s1, a + 4, self.after_call(a + 4))); return L
+        if key == 0x66d:
+            E('/* flushreg: frames are always in memory */'); return L
+        if key == 0x670:
+            E('{ uint64_t res = (uint64_t)%s * (uint64_t)%s; %s }' % (s1, s2, self.pair_set(a, w, 'res'))); return L
+        if key == 0x671:
+            if (w >> 12) & 1:
+                src2 = '(uint64_t)%du' % ((w >> 14) & 31)
+            else:
+                s = (w >> 14) & 31
+                src2 = '((uint64_t)%s | ((uint64_t)%s << 32))' % (R(s), R(s + 1))
+            d = (w >> 19) & 31
+            E('{ uint64_t t1 = %s, t2 = %s; uint32_t q = t1 ? (uint32_t)(t2 / t1) : 0, rm = t1 ? (uint32_t)(t2 %% t1) : 0; %s = rm; %s = q; }'
+              % (s1, src2, R(d), R(d + 1))); return L
+        if key == 0x674:
+            E(self.fset(a, w, '(double)(int32_t)%s' % s1)); return L
+        if key == 0x675:
+            E(self.fset(a, w, '(double)(int32_t)%s' % s1, True)); return L
+        if key in (0x676, 0x677):
+            p = key == 0x676
+            E(self.fset(a, w, '%s * pow(2.0, (double)(int32_t)%s)' % (self.f2(w, p), s1), p)); return L
+        # two-operand FP: (expression, pair?)
+        fp2 = {0x680: ('atan2(t2f, t1f)', False), 0x681: ('t2f * log2(t1f + 1.0)', False),
+               0x682: ('t2f * log2(t1f)', False), 0x683: ('fmod(t2f, t1f)', False),
+               0x78b: ('t2f / t1f', False), 0x78c: ('t2f * t1f', False), 0x78d: ('t2f - t1f', False),
+               0x78f: ('t2f + t1f', False),
+               0x690: ('atan2(t2f, t1f)', True), 0x692: ('t2f * log2(t1f)', True),
+               0x79b: ('t2f / t1f', True), 0x79c: ('t2f * t1f', True), 0x79d: ('t2f - t1f', True),
+               0x79f: ('t2f + t1f', True)}
+        fp1 = {0x688: ('sqrt(t1f)', False), 0x689: ('pow(2.0, t1f) - 1.0', False), 0x68a: ('logb(t1f)', False),
+               0x68b: ('rnd(c, t1f)', False), 0x68c: ('sin(t1f)', False), 0x68d: ('cos(t1f)', False),
+               0x68e: ('tan(t1f)', False),
+               0x698: ('sqrt(t1f)', True), 0x699: ('pow(2.0, t1f) - 1.0', True), 0x69a: ('logb(t1f)', True),
+               0x69b: ('rnd(c, t1f)', True), 0x69c: ('sin(t1f)', True), 0x69d: ('cos(t1f)', True),
+               0x69e: ('tan(t1f)', True)}
+        if key in fp2:
+            ex, p = fp2[key]
+            E('{ double t1f = %s, t2f = %s; %s }' % (self.f1(w, p), self.f2(w, p), self.fset(a, w, ex, p)))
+            return L
+        if key in fp1:
+            ex, p = fp1[key]
+            E('{ double t1f = %s; %s }' % (self.f1(w, p), self.fset(a, w, ex, p)))
+            return L
+        if key in (0x685, 0x695):
+            p = key == 0x695
+            E('{ double t1f = %s, t2f = %s; cmpd(c, t1f, t2f); }' % (self.f1(w, p), self.f2(w, p))); return L
+        if key == 0x6c0:
+            I('(uint32_t)d2i32(rnd(c, %s))' % self.f1(w)); return L
+        if key == 0x6c1:
+            E('{ uint64_t res = (uint64_t)d2i64(rnd(c, %s)); %s }' % (self.f1(w), self.pair_set(a, w, 'res'))); return L
+        if key == 0x6c2:
+            I('(uint32_t)d2i32(trunc(%s))' % self.f1(w)); return L
+        if key == 0x6c3:
+            E('{ uint64_t res = (uint64_t)d2i64(trunc(%s)); %s }' % (self.f1(w), self.pair_set(a, w, 'res'))); return L
+        if key == 0x6c9:
+            E(self.fset(a, w, self.f1(w))); return L
+        if key == 0x6d9:
+            E(self.fset(a, w, self.f1(w, True), True)); return L
+        if key in (0x6e1, 0x6e9):
+            E('i960_movre(c, 0x%xu);' % w); return L
+        if key == 0x6e2:
+            E('{ double t1f = %s, t2f = %s; %s }' % (self.f1(w, True), self.f2(w, True),
+                                                    self.fset(a, w, 't2f >= 0.0 ? fabs(t1f) : -fabs(t1f)', True))); return L
+        self.unhandled.append((a, 'reg %03x' % key))
+        return ['i960_fatal(c, 0x%x, "unhandled reg op %03x");' % (a, key)]
+
+    def pair_set(self, a, w, v):
+        if (w >> 13) & 1:
+            return 'i960_fatal(c, 0x%x, "pair set on literal");' % a
+        d = (w >> 19) & 31
+        return '%s = (uint32_t)%s; %s = (uint32_t)(%s >> 32);' % (R(d), v, R(d + 1), v)
+
+    # ---------- whole function ----------
+    def emit(self):
+        e = self.entry
+        name = 'F_%08x' % e
+        entries = sorted({e} | (self.fn['resumes'] & self.insns))
+        o = self.out
+        o.append('void %s(I960 *c)\n{' % name)
+        o.append('    switch (c->ip) {')
+        for x in entries:
+            o.append('    case 0x%xu: goto L_%x;' % (x, x))
+        o.append('    default: i960_bad_entry(c, 0x%xu); return;\n    }' % e)
+        addrs = self.fn['insns']
+        for i, a in enumerate(addrs):
+            ln, body = self.insn(a)
+            o.append('L_%x:' % a)
+            o.append('    c->cycles++;')
+            for l in body:
+                o.append('    ' + l)
+            nxt = a + ln
+            if i + 1 < len(addrs) and addrs[i + 1] == nxt:
+                continue
+            # end of a straight run: the next address isn't in this function
+            o.append('    c->ip = 0x%xu; return;' % nxt)
+        o.append('}')
+        return name, entries
+
+
+HEADER = r'''/* Generated by tools/i960recomp.py from the game's i960 program. Do not edit. */
+#include <math.h>
+#include "i960.h"
+#include "i960_ops.h"
+
+'''
+
+
+def main():
+    img = Image(open(sys.argv[1], 'rb').read())
+    out_dir = sys.argv[2]
+    extra = load_extra(sys.argv[3] if len(sys.argv) > 3 else None)
+    funcs = discover(img, extra)
+    os.makedirs(out_dir, exist_ok=True)
+    names, table, unhandled = {}, {}, []
+    files = []
+    chunk, idx = [], 0
+
+    def flush():
+        nonlocal chunk, idx
+        if not chunk:
+            return
+        p = os.path.join(out_dir, 'i960_%02d.c' % idx)
+        with open(p, 'w', newline='\n') as f:
+            f.write(HEADER)
+            f.write('\n'.join(chunk) + '\n')
+        files.append(p)
+        chunk, idx = [], idx + 1
+
+    count = 0
+    for e in sorted(funcs):
+        fe = FuncEmitter(img, e, funcs[e])
+        name, entries = fe.emit()
+        names[e] = name
+        for x in entries:
+            # prefer the function that starts at x, else the first one seen
+            if x not in table or x == e:
+                table[x] = name
+        unhandled += fe.unhandled
+        chunk.append('\n'.join(fe.out))
+        count += 1
+        if count % FUNCS_PER_FILE == 0:
+            flush()
+    flush()
+    with open(os.path.join(out_dir, 'i960_table.c'), 'w', newline='\n') as f:
+        f.write('/* Generated by tools/i960recomp.py. Do not edit. */\n#include "i960.h"\n')
+        for n in sorted(set(table.values())):
+            f.write('void %s(I960 *c);\n' % n)
+        f.write('const i960_entry i960_entries[] = {\n')
+        for x in sorted(table):
+            f.write('    { 0x%xu, %s },\n' % (x, table[x]))
+        f.write('};\nconst int i960_entry_count = %d;\n' % len(table))
+    print('%d functions in %d files, %d dispatch entries, %d unhandled instructions'
+          % (len(funcs), len(files), len(table), len(unhandled)))
+    for a, m in unhandled[:30]:
+        print('  %x: %s' % (a, m))
+
+
+if __name__ == '__main__':
+    main()

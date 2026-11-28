@@ -1,0 +1,100 @@
+/* Motor Raid: windowed build. Runs the recompiled game and shows its 2D tilemap layer each frame.
+ * usage: motoraid.exe [rom folder] [--no-gamma] [--scale N] */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "board/model2.h"
+#include "video/glload.h"
+#include "video/m2video.h"
+
+static HWND hwnd;
+static HDC dc;
+static LARGE_INTEGER freq, next_tick;
+static double frame_ticks;
+static uint64_t shot_frame;
+static const char *shot_path;
+
+/* --shot: save the back buffer as a 24-bit BMP, then exit */
+static void save_shot(int w, int h)
+{
+    int stride = (w * 3 + 3) & ~3;
+    uint8_t *px = malloc((size_t)stride * h);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, w, h, 0x80E0 /* GL_BGR */, GL_UNSIGNED_BYTE, px);
+    FILE *f = fopen(shot_path, "wb");
+    if (f) {
+        uint32_t size = 54 + (uint32_t)(stride * h);
+        uint8_t hd[54] = { 'B', 'M' };
+        memcpy(hd + 2, &size, 4); hd[10] = 54; hd[14] = 40;
+        memcpy(hd + 18, &w, 4); memcpy(hd + 22, &h, 4); hd[26] = 1; hd[28] = 24;
+        fwrite(hd, 1, 54, f); fwrite(px, 1, (size_t)stride * h, f); fclose(f);
+        printf("saved %s at frame %llu\n", shot_path, (unsigned long long)m2.frame);
+    }
+    free(px);
+    ExitProcess(0);
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_CLOSE || msg == WM_DESTROY) { ExitProcess(0); }
+    return DefWindowProcA(h, msg, wp, lp);
+}
+
+static void on_frame(void)
+{
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    RECT r;
+    GetClientRect(hwnd, &r);
+    M2Video in = { m2.tile_ram, m2.char_ram, (const uint16_t *)m2.pal_page, (const uint16_t *)m2.xlat_page };
+    m2video_frame(&in, r.right - r.left, r.bottom - r.top);
+    if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top);
+    SwapBuffers(dc);
+    /* pace to the board's 57.5 Hz */
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    next_tick.QuadPart += (LONGLONG)frame_ticks;
+    if (now.QuadPart > next_tick.QuadPart + (LONGLONG)(frame_ticks * 4)) next_tick = now;   /* fell behind: resync */
+    while (now.QuadPart < next_tick.QuadPart) {
+        LONGLONG left = (next_tick.QuadPart - now.QuadPart) * 1000 / freq.QuadPart;
+        if (left > 2) Sleep((DWORD)(left - 1));
+        QueryPerformanceCounter(&now);
+    }
+    if ((m2.frame % 300) == 0) {
+        char t[128];
+        snprintf(t, sizeof t, "Motor Raid - frame %llu", (unsigned long long)m2.frame);
+        SetWindowTextA(hwnd, t);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *roms = "roms";
+    int gamma = 1, scale = 2;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-gamma")) gamma = 0;
+        else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--shot") && i + 2 < argc) { shot_frame = strtoull(argv[++i], NULL, 10); shot_path = argv[++i]; }
+        else roms = argv[i];
+    }
+    if (scale < 1) scale = 1;
+    WNDCLASSA wc = { CS_OWNDC, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_ARROW), NULL, NULL, "motoraid" };
+    RegisterClassA(&wc);
+    RECT r = { 0, 0, 496 * scale, 384 * scale };
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    hwnd = CreateWindowA("motoraid", "Motor Raid", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
+                         r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    HGLRC rc;
+    if (!gl_create_context(hwnd, &dc, &rc)) return 1;
+    gl_swap_interval(0);
+    if (!m2video_init(gamma)) return 1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&next_tick);
+    frame_ticks = (double)freq.QuadPart * 656.0 * 424.0 / 16000000.0;
+    CreateDirectoryA("nvram", NULL);
+    m2_init(roms, "nvram/motoraid_eeprom.bin");
+    m2.on_frame = on_frame;
+    i960_run(&m2.cpu);
+    return 0;
+}
