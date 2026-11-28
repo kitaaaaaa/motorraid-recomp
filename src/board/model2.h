@@ -33,6 +33,8 @@ typedef struct M2 {
 } M2;
 
 extern M2 m2;
+extern int m2_segal_unlocked;   /* settings menu: Segal code counts as entered (tools/i960recomp.py) */
+extern int m2_alt_color;        /* settings menu: player bike in the CPU colours (tools/i960recomp.py) */
 extern int m2_max_detail;   /* --max-detail: game-code patches in tools/i960recomp.py */
 void m2_init(const char *romdir, const char *eeprom_path);   /* eeprom_path NULL = blank, not saved */
 

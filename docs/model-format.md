@@ -149,15 +149,23 @@ Code at 0x200000+ is the game's RAM copy of prog 0xB0000 .. 0xD0000.
   frame 0 (the platform turns, the pose does not).
 - Rider root = bike body x scale 0.1 (riders are modelled at 10x), plus a small speed-driven lift (0.3 x a speed
   value, 0.0029 in the traced frame).
+- Joints (measured over all 199 motions, 4,552 frames): for each pair of parts, the point fixed in both parts'
+  frames solved by least squares stays fixed to 0.001 or better for 11 pairs (others: 3 to 17 units off):
+  parts 8-3-0 and 9-4-1 (legs), 2 (head) and 5-13-11 / 6-14-12 (arms) on 10; part 7 meets 8, 9 and 10 with
+  0.9 to 1.2 of play, so it is the free root. tools/m2chars.py `--racers` exports each racer rigged: one
+  skinned mesh on an armature (bike, front wheel, swing arm, rear wheel, rider root, 15 rider bones at those
+  pivots), all motions as bone animations; re-posed from the file it matches the game's part matrices to 9e-5.
 
 ## 10. Bikes (verified on racers 0, 1, 3)
 
 - Bike row: `prog[0xCF050 + 4n]` -> 12 model numbers (23 rows exist; `0xCF090` holds a second set, which the
-  game uses when: **open**). Slots 0-4 are the body at decreasing detail (e.g. 192, 110, 98, 64, 10 polygons),
-  7-9 shadows (projected onto the ground, not rigid).
-- Drawn in a race: slot 0 at the body origin, slot 5 at the floats `prog[0xE650 + 12n]`, slot 11 at
-  `prog[0xE6D0 + 12n]`, each turned about the bike's x axis by code (wheel spin; rest = 0). Shadow offset
-  `prog[0xE750 + 12n]`. Rider root offset table `prog[0xE850 + 12n]`.
+  game uses when: **open**). Slots 0-4 are the body at decreasing detail (e.g. 192, 110, 98, 64, 10 polygons).
+- Drawn in a race (verified, attract race frame 1360, racer 0: matrices relative to the body): slot 0 at the
+  body origin; slot 5, the front wheel, at the floats `prog[0xE650 + 12n]`, turned about x (spin); slot 11,
+  the swing arm, at `prog[0xE6D0 + 12n]`, not turned; slot 7, the rear wheel (53 polygons, geometrizer mode 2,
+  no stored normals used), at the swing arm plus `prog[0xE750 + 12n]` (racer 0: (0, 0.1246, -1.0235) +
+  (0, -0.0633, -0.7514) = the sent (0, 0.0613, -1.7749)), turned about x (spin). Slots 8 and 9 are probably
+  lower-detail rear wheels (same polygon counts as 7; **open**). Rider root offset table `prog[0xE850 + 12n]`.
 - Selection screen (routine 0x8DEB0 / 0x8DA44): the bike is whole high-detail models drawn with one matrix,
   e.g. ROBIN 0x119E + 0x119F (+ floor 0x11C6); GUNZ 0x11A0/0x11A1, GEILA 0x11A2/0x11A3, I-O 0x11AB/0x11AC.
   Only these four characters can be selected; the other part lists are computer racers.
@@ -221,10 +229,10 @@ in the recompiled code (tools/i960recomp.py `_MAX_DETAIL`, flag `m2_max_detail`)
   the table at 0x517A10; racers (0x203168) are only drawn on marked sections.
 - Stage object ring (task 0x22110): objects (player's section + k) mod n for k = 0..F and -1..-B, n at
   0x21F5C + stage * 16 (= the section count), F and B at 0x21FC0[stage * 3 + mode] (stage 1: 3, 9 or 19).
-- Racers (loop 0x20182C): only the player's racer takes the full path: body slot 0, wheels slots 5 and 11, shadow
-  8, the 15-part rider with its motion. Every other racer goes to 0x202F60, which stores a level at racer
+- Racers (loop 0x20182C): only the player's racer takes the full path: body slot 0, front wheel 5, swing arm 11,
+  rear wheel 7 (section 10), the 15-part rider with its motion. Every other racer goes to 0x202F60, which stores a level at racer
   +0x350: 1 within 20 units (40 on stage 12) while the frame is under 3,199 polygons (4,265) and few racers are
-  near (body slot 1, wheels 6 and 10, a 10-part rider of models 0x72/0x80-0x88), 2 within 40, 3 within 65,
+  near (body slot 1, slots 6 and 10, a 10-part rider of models 0x72/0x80-0x88), 2 within 40, 3 within 65,
   4 further (the 10-polygon slot 4, no rider). Off-screen racers are not drawn.
 - Polygon budgets: the frame's polygon count (0x518F90) also stops the trackside rows at 0x216CD0 (5,000).
 - `--max-detail`: every course section once (no limit; n / 2 steps forward, the rest back), the whole object

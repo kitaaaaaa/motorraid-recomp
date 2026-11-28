@@ -17,6 +17,8 @@
 
 M2 m2;
 int m2_max_detail;   /* --max-detail */
+int m2_segal_unlocked, m2_segal_done;   /* settings menu SEGAL option; the patch in tools/i960recomp.py */
+int m2_alt_color;   /* settings menu BIKE COLOR option (the CPU-colour code); tools/i960recomp.py */
 
 /* ---------------- ROM loading ---------------- */
 static uint8_t *load_file(const char *dir, const char *name, size_t want)

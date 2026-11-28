@@ -8,6 +8,7 @@
  *                 detail with its rider (no levels of detail), with no polygon budgets
  *                 (patches in tools/i960recomp.py; docs/model-format.md section 12)
  *   Alt+Enter     toggles borderless fullscreen
+ *   F1 / pad Back+Start  settings menu (src/ui/menu.c); F3 is the arcade Service button
  *   --record N    write N frames as raw bottom-up BGR (window size) to stdout, as fast as it runs,
  *                 with the sound board in step (M2_WAV=file.wav keeps its audio), then exit
  *   --shot N f.bmp save frame N and exit; prints the course camera (the view matrix the course routine
@@ -30,6 +31,7 @@
 #include "video/m2video.h"
 #include "platform/input_win.h"
 #include "snd/sndboard.h"
+#include "ui/menu.h"
 
 static HWND hwnd;
 static HDC dc;
@@ -180,10 +182,20 @@ static void script_inputs(void)
     }
 }
 
+/* the last game frame again, for the settings menu (the game is paused under it) */
+static void redraw_game(int w, int h)
+{
+    int16_t hs = m2.stub[0x104] ? *(int16_t *)m2.stub[0x104] : 0, vs = m2.stub[0x106] ? *(int16_t *)m2.stub[0x106] : 0;
+    M2Video in = { m2.tile_ram, m2.char_ram, (const uint16_t *)m2.pal_page, (const uint16_t *)m2.xlat_page,
+                   &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs };
+    m2video_frame(&in, w, h);
+}
+
 static void on_frame(void)
 {
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    if (!record_frames && !shot_path) menu_poll(hwnd, dc, redraw_game);
     if (!record_frames) input_update(hwnd);
     script_inputs();
     RECT r;
@@ -278,6 +290,7 @@ int main(int argc, char **argv)
     CreateDirectoryA("nvram", NULL);
     { extern int m2geo_trace_frame; const char *d = getenv("M2_GEOTRACE"); if (d) m2geo_trace_frame = atoi(d); }   /* capture */
     m2_init(roms, "nvram/motoraid_eeprom.bin");
+    menu_init("nvram/motoraid_port.ini");
     if (record_frames) _setmode(_fileno(stdout), _O_BINARY);
     if (!snd_start(roms, !record_frames)) fprintf(stderr, "sound board failed to start; running without sound\n");
     m2.on_frame = on_frame;

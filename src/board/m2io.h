@@ -12,5 +12,7 @@ extern M2Inputs m2_inputs;
 void    m2io_init(const char *eeprom_path);   /* NULL = blank EEPROM, not saved */
 uint8_t m2io_read(int reg);
 void    m2io_write(int reg, uint8_t v);
+uint8_t *m2io_eeprom(void);        /* the 93C46 contents, 128 bytes (file layout) */
+void    m2io_eeprom_save(void);   /* write them to the EEPROM file */
 
 #endif

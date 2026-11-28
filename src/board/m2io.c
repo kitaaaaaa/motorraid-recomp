@@ -22,6 +22,10 @@ static void ee_save(void)
     if (f) { fwrite(E.mem, 2, 64, f); fclose(f); }
 }
 
+/* the settings menu: the chip's 128 bytes as the game stores them, and saving them */
+uint8_t *m2io_eeprom(void) { return (uint8_t *)E.mem; }
+void m2io_eeprom_save(void) { ee_save(); }
+
 static int ee_do(void)
 {
     if (E.state == E_READ) return (E.shift & 0x80000000u) != 0;

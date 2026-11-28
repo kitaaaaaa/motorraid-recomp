@@ -29,7 +29,8 @@ MOTIONS = 0x45250
 MOTION_COUNT = 199
 PART_LISTS = 0x35460
 BIKE_ROWS = 0xCF050
-OFFSET_A, OFFSET_B = 0xE650, 0xE6D0
+OFFSET_A, OFFSET_B = 0xE650, 0xE6D0   # front wheel (slot 5), swing arm (slot 11): from the bike body
+REAR_WHEEL = 0xE750                    # rear wheel (slot 7): from the swing arm (docs/model-format.md section 10)
 SELECT_MOTION = 0x8CB10
 MOTION_FPS = 57.52 * 1.2
 ENV_RECORDS = 0x28B4890   # data: env-map (chrome) records, docs/model-format.md section 10
@@ -400,6 +401,159 @@ def racer(rom, state, n, path, motions):
     g.write(path)
 
 
+# Rider rig (measured over all 199 motions, every 3rd frame, 4,552 frames): for each pair of parts, the point
+# fixed in both parts' frames was solved by least squares; these 11 pairs keep one to 0.001 or better (the
+# others are off by 3 to 17 units), so they are joints: legs 8-3-0 and 9-4-1, head 2 and arms 5-13-11 and
+# 6-14-12 on part 10. Part 7 joins 8, 9 and 10 with play (0.9 to 1.2): the motions move it freely, so it is
+# the root. Names follow where each part is in the rest pose (x < 0 is the rider's left).
+RIG = [(7, 'pelvis', None), (10, 'chest', 7), (2, 'head', 10),
+       (5, 'upper_arm.L', 10), (13, 'forearm.L', 5), (11, 'hand.L', 13),
+       (6, 'upper_arm.R', 10), (14, 'forearm.R', 6), (12, 'hand.R', 14),
+       (8, 'thigh.L', 7), (3, 'shin.L', 8), (0, 'foot.L', 3),
+       (9, 'thigh.R', 7), (4, 'shin.R', 9), (1, 'foot.R', 4)]
+
+
+def gl4(m):
+    """Geometrizer 12-float matrix -> 4x4 in glTF space (z flipped)."""
+    import numpy as np
+    M = np.eye(4)
+    for i in range(3):
+        for j in range(3):
+            M[i, j] = m[i + 3 * j] * S[i] * S[j]
+        M[i, 3] = m[9 + i] * S[i]
+    return M
+
+
+def trs(M):
+    """4x4 (rotation, uniform scale, translation) -> glTF translation, rotation xyzw, scale."""
+    import numpy as np
+    sc = float(np.linalg.norm(M[:3, 0]))
+    G = M[:3, :3] / sc
+    tr = G[0, 0] + G[1, 1] + G[2, 2]
+    if tr > 0:
+        s = math.sqrt(tr + 1) * 2
+        q = [(G[2, 1] - G[1, 2]) / s, (G[0, 2] - G[2, 0]) / s, (G[1, 0] - G[0, 1]) / s, 0.25 * s]
+    elif G[0, 0] > G[1, 1] and G[0, 0] > G[2, 2]:
+        s = math.sqrt(1 + G[0, 0] - G[1, 1] - G[2, 2]) * 2
+        q = [0.25 * s, (G[0, 1] + G[1, 0]) / s, (G[0, 2] + G[2, 0]) / s, (G[2, 1] - G[1, 2]) / s]
+    elif G[1, 1] > G[2, 2]:
+        s = math.sqrt(1 + G[1, 1] - G[0, 0] - G[2, 2]) * 2
+        q = [(G[0, 1] + G[1, 0]) / s, 0.25 * s, (G[1, 2] + G[2, 1]) / s, (G[0, 2] - G[2, 0]) / s]
+    else:
+        s = math.sqrt(1 + G[2, 2] - G[0, 0] - G[1, 1]) * 2
+        q = [(G[0, 2] + G[2, 0]) / s, (G[1, 2] + G[2, 1]) / s, 0.25 * s, (G[1, 0] - G[0, 1]) / s]
+    n = math.sqrt(sum(x * x for x in q))
+    return [float(x) for x in M[:3, 3]], [float(x / n) for x in q], sc
+
+
+def rig_pivots(motions):
+    """Each jointed part's pivot in its own frame (glTF space), solved over all motions as above."""
+    import numpy as np
+    piv = {7: np.zeros(3)}
+    for c, name, p in RIG:
+        if p is None:
+            continue
+        A, B = [], []
+        for mo in motions:
+            for f in range(0, len(mo[c]), 3):
+                P, C = gl4(mo[p][f]), gl4(mo[c][f])
+                Rp, tp, Rc, tc = P[:3, :3], P[:3, 3], C[:3, :3], C[:3, 3]
+                A.append(np.hstack([Rp.T @ Rc, -np.eye(3)]))
+                B.append(-(Rp.T @ (tc - tp)))
+        piv[c] = np.linalg.lstsq(np.vstack(A), np.concatenate(B), rcond=None)[0][:3]
+    return piv
+
+
+def racer_rigged(rom, state, n, path, motions, piv):
+    """The racer as one skinned mesh on an armature: bike root with the front wheel (slot 5), swing arm
+    (slot 11) and rear wheel (slot 7, on the arm), and the rider's 15 parts as bones at their pivots; every
+    vertex fully on its part's bone, so the game's motions play exactly. All 199 motions are animations of
+    the rider's bones (rest pose: motion 2 frame 39)."""
+    import numpy as np
+    d = Data(rom)
+    g = Glb(rom, state)
+    row = d.pw(BIKE_ROWS + 4 * n)
+    ids = [d.pw(row + 4 * k) for k in range(12)]
+    parts = d.part_models(n)
+    rest = motions[2]
+    T = lambda v: np.array([[1, 0, 0, v[0]], [0, 1, 0, v[1]], [0, 0, 1, v[2]], [0, 0, 0, 1.0]])
+    joints = [('bike', None, np.eye(4))]   # (name, parent joint, local 4x4 at rest)
+    for slot, table in ((5, OFFSET_A), (11, OFFSET_B)):
+        off = [d.pf(table + 12 * n + 4 * i) for i in range(3)]
+        joints.append(('bike_part%d' % slot, 0, T([off[0], off[1], -off[2]])))
+    joints.append(('rider', 0, np.diag([0.1, 0.1, 0.1, 1.0])))
+
+    def bone(mo, f, c):
+        return gl4(mo[c][min(f, len(mo[c]) - 1)]) @ T(piv[c])
+
+    bone_of = {}
+    for c, name, p in RIG:
+        bone_of[c] = len(joints)
+        L = bone(rest, 39, c) if p is None else np.linalg.inv(bone(rest, 39, p)) @ bone(rest, 39, c)
+        joints.append((name, 3 if p is None else bone_of[p], L))
+    # rear wheel: slot 7, at the swing arm plus prog[0xE750 + 12n], turned about x by the game (spin)
+    off = [d.pf(REAR_WHEEL + 12 * n + 4 * i) for i in range(3)]
+    rear = len(joints)
+    joints.append(('bike_part7', 2, T([off[0], off[1], -off[2]])))
+    root = g.node('racer_%d' % n)
+    jn, world = [], []
+    for name, par, L in joints:
+        jn.append(g.node(name, root if par is None else jn[par], trs=trs(L)))
+        world.append(L if par is None else world[par] @ L)
+    # one mesh: each part's polygons placed in the rest pose, weighted to its joint
+    pieces = [(ids[0], 0, np.eye(4)), (ids[5], 1, world[1]), (ids[11], 2, world[2]), (ids[7], rear, world[rear])]
+    for c, name, p in RIG:
+        pieces.append((parts[c], bone_of[c], world[3] @ gl4(rest[c][39])))
+    groups = {}
+    for mid, j, M in pieces:
+        if not mid:
+            continue
+        raw = mx.parse_model(rom, mid, raw=True)
+        for (verts, uvs, th, attr, normal), rv in zip(g.final_polys(mid, (), None), raw):
+            mat = g.material(th, attr, g.bright(attr, normal, rv[0][2], None))
+            w, h = 32 << (th[0] & 7), 32 << ((th[0] >> 3) & 7)
+            gr = groups.setdefault(mat, ([], [], [], []))
+            base = len(gr[0])
+            pos, tris = mx.triangles(verts, normal)
+            for pt, (u, v) in zip(pos, uvs):
+                q = M @ np.array([pt[0], pt[1], pt[2], 1.0])
+                gr[0].append((float(q[0]), float(q[1]), float(q[2])))
+                gr[1].append((u / w, v / h))
+                gr[3].append(j)
+            for tri in tris:
+                gr[2].extend(base + i for i in tri)
+    prims = []
+    for mat, (pos, uv, idx, jj) in groups.items():
+        pa = g.accessor(b''.join(struct.pack('<3f', *q) for q in pos), 5126, len(pos), 'VEC3',
+                        {'min': [min(q[i] for q in pos) for i in range(3)], 'max': [max(q[i] for q in pos) for i in range(3)]})
+        ta = g.accessor(b''.join(struct.pack('<2f', *t) for t in uv), 5126, len(uv), 'VEC2')
+        ja = g.accessor(b''.join(struct.pack('<4H', j, 0, 0, 0) for j in jj), 5123, len(jj), 'VEC4')
+        wa = g.accessor(struct.pack('<4f', 1, 0, 0, 0) * len(jj), 5126, len(jj), 'VEC4')
+        ia = g.accessor(struct.pack('<%dI' % len(idx), *idx), 5125, len(idx), 'SCALAR')
+        prims.append({'attributes': {'POSITION': pa, 'TEXCOORD_0': ta, 'JOINTS_0': ja, 'WEIGHTS_0': wa},
+                      'indices': ia, 'material': mat})
+    g.gl['meshes'].append({'name': 'racer_%d' % n, 'primitives': prims})
+    ibm = g.accessor(b''.join(struct.pack('<16f', *np.linalg.inv(W).T.flatten()) for W in world), 5126, len(world), 'MAT4')
+    g.gl['skins'] = [{'name': 'racer_%d_rig' % n, 'joints': jn, 'skeleton': jn[0], 'inverseBindMatrices': ibm}]
+    mesh_node = g.node('racer_%d_mesh' % n, root)
+    g.gl['nodes'][mesh_node].update(mesh=len(g.gl['meshes']) - 1, skin=0)
+    # motions: each rider bone's local transform per frame
+    for i, mo in enumerate(motions):
+        count = max(len(p) for p in mo if p)
+        times = struct.pack('<%df' % count, *[k / MOTION_FPS for k in range(count)])
+        tacc = g.accessor(times, 5126, count, 'SCALAR', {'min': [0.0], 'max': [(count - 1) / MOTION_FPS]})
+        anim = {'name': 'motion_%03d' % i, 'channels': [], 'samplers': []}
+        for c, name, p in RIG:
+            loc = [trs(bone(mo, f, c) if p is None else np.linalg.inv(bone(mo, f, p)) @ bone(mo, f, c)) for f in range(count)]
+            ta = g.accessor(b''.join(struct.pack('<3f', *t) for t, q, sc in loc), 5126, count, 'VEC3')
+            ra = g.accessor(b''.join(struct.pack('<4f', *q) for t, q, sc in loc), 5126, count, 'VEC4')
+            for pth, acc in (('translation', ta), ('rotation', ra)):
+                anim['samplers'].append({'input': tacc, 'output': acc, 'interpolation': 'LINEAR'})
+                anim['channels'].append({'sampler': len(anim['samplers']) - 1, 'target': {'node': jn[bone_of[c]], 'path': pth}})
+        g.gl['animations'].append(anim)
+    g.write(path)
+
+
 def selection_exact(rom, state, trace, window, out_dir):
     """scene.json + PNGs for tools/m2selspin.py: every object of one selection-screen 3D window, placed in the
     game's camera space as drawn (Blender axes: Model 2 x, z, y), with the game's shading data (tools/m2blend.py
@@ -567,10 +721,11 @@ def main():
     motions = [d.motion(i) for i in range(MOTION_COUNT)]
     if '--tgpcos' in sys.argv:
         load_tgp_cs(sys.argv[sys.argv.index('--tgpcos') + 1])
-    if '--racers' in sys.argv:
+    if '--racers' in sys.argv:   # rigged: one skinned mesh on an armature (RIG), all motions on the bones
         state = mx.State(state_dir)
+        piv = rig_pivots(motions)
         for n in range(10):
-            racer(rom, state, n, os.path.join(out, 'racer_%d.glb' % n), motions)
+            racer_rigged(rom, state, n, os.path.join(out, 'racer_%d.glb' % n), motions, piv)
             print('racer_%d.glb' % n)
     if '--exact' in sys.argv:   # --exact <state dir>:<trace>:<window>: tools/m2selspin.py data in <out dir>
         sdir, trace, wi = sys.argv[sys.argv.index('--exact') + 1].rsplit(':', 2)

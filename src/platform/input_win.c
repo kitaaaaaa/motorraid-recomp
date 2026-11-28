@@ -54,7 +54,7 @@ void input_update(HWND window)
         coin = key('5');
         start = (key(VK_RETURN) && !key(VK_MENU)) || key('1');   /* Alt+Enter is fullscreen */
         test = key(VK_F2);
-        service = key(VK_F1);
+        service = key(VK_F3);   /* F1 opens the settings menu */
         punch = key('Z') || key('J');
         kick = key('X') || key('K');
         up = key(VK_UP) || key('W');
@@ -83,6 +83,7 @@ void input_update(HWND window)
             if (lx < -0.001f || lx > 0.001f) lean = lx;
             if (p->buttons & XB_X) punch = 1;
             if (p->buttons & XB_A) kick = 1;
+            if ((p->buttons & (XB_START | XB_BACK)) == (XB_START | XB_BACK)) continue;   /* settings menu */
             if (p->buttons & XB_START) start = 1;
             if (p->buttons & XB_BACK) coin = 1;
         }
@@ -100,4 +101,31 @@ void input_update(HWND window)
     /* bank: 0x80 centre; MAME's PORT_REVERSE makes left the higher value */
     int v = 0x80 - (int)(lean * 127.0f);
     m2_inputs.analog[2] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+}
+
+/* Settings menu: navigation buttons held now (keys while the window has focus, and every pad) */
+unsigned input_nav(HWND window)
+{
+    unsigned b = 0;
+    if (GetForegroundWindow() != window) return 0;
+    if (key(VK_UP) || key('W')) b |= NAV_UP;
+    if (key(VK_DOWN) || key('S')) b |= NAV_DOWN;
+    if (key(VK_LEFT) || key('A')) b |= NAV_LEFT;
+    if (key(VK_RIGHT) || key('D')) b |= NAV_RIGHT;
+    if ((key(VK_RETURN) && !key(VK_MENU)) || key(VK_SPACE)) b |= NAV_OK;
+    if (key(VK_ESCAPE) || key(VK_BACK)) b |= NAV_BACK;
+    if (key(VK_F1)) b |= NAV_MENU;
+    XState xs;
+    for (DWORD i = 0; xget && i < 4; i++) {
+        if (xget(i, &xs) != 0) continue;
+        XPad *p = &xs.pad;
+        if (p->buttons & XB_UP || p->ly > 16000) b |= NAV_UP;
+        if (p->buttons & XB_DOWN || p->ly < -16000) b |= NAV_DOWN;
+        if (p->buttons & XB_LEFT || p->lx < -16000) b |= NAV_LEFT;
+        if (p->buttons & XB_RIGHT || p->lx > 16000) b |= NAV_RIGHT;
+        if (p->buttons & XB_A) b |= NAV_OK;
+        if (p->buttons & XB_B) b |= NAV_BACK;
+        if ((p->buttons & (XB_START | XB_BACK)) == (XB_START | XB_BACK)) b |= NAV_MENU;
+    }
+    return b;
 }
