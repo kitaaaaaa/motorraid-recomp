@@ -6,7 +6,14 @@
  *                 elements move out to the screen edges (default: the arcade's 496x384)
  *   Alt+Enter     toggles borderless fullscreen
  *   --record N    write N frames as raw bottom-up BGR (window size) to stdout, as fast as it runs,
- *                 with the sound board in step (M2_WAV=file.wav keeps its audio), then exit */
+ *                 with the sound board in step (M2_WAV=file.wav keeps its audio), then exit
+ *   --shot N f.bmp save frame N and exit; prints the course camera (the view matrix the course routine
+ *                 sent) and the 3D screen offsets
+ * Asset capture (tools/m2export.py, m2sky.py; docs/model-format.md):
+ *   M2_SCRIPT="first-last:input,..."  hold inputs over frame ranges (coin, start, throttle, left, ...)
+ *   M2_POKE="addr=value@first-last"   hold a main-board word over frame ranges (stage number: 517ae0)
+ *   M2_STATEDUMP=1  with --shot: write texram0/1, luma, pal, xlat, tile, char .bin to the current folder
+ *   M2_SKYLOG=1     log camera angles, tile scroll registers and the course camera each frame (stderr) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +57,19 @@ static void save_shot(int w, int h)
                    p->z[0], p->x[0], p->y[0], p->u[0], p->v[0], p->th[0], p->th[1], p->th[2], p->th[3],
                    p->viewport[0], p->viewport[1], p->viewport[2], p->viewport[3], p->center[0], p->center[1], p->window);
         }
+        {   /* capture */
+            extern uint32_t m2geo_course_cam[12];
+            printf("course camera");
+            for (int i = 0; i < 12; i++) printf("%c%08x", i ? ',' : ' ', m2geo_course_cam[i]);
+            printf("\ncrtc %d %d\n", 84 + (m2.stub[0x104] ? *(int16_t *)m2.stub[0x104] : 0), 130 + (m2.stub[0x106] ? *(int16_t *)m2.stub[0x106] : 0));
+        }
+        if (getenv("M2_STATEDUMP")) {   /* capture: video state for the asset decoding */
+            static const struct { const char *n; size_t sz; } F[7] = { { "texram0.bin", 0x200000 }, { "texram1.bin", 0x200000 },
+                { "luma.bin", 0x8000 }, { "pal.bin", 0x4000 }, { "xlat.bin", 0xc000 }, { "tile.bin", 0x10000 }, { "char.bin", 0x80000 } };
+            const void *src[7] = { m2.texram0, m2.texram1, m2.lumaram, m2.pal_page, m2.xlat_page, m2.tile_ram, m2.char_ram };
+            for (int i = 0; i < 7; i++) { FILE *o = fopen(F[i].n, "wb"); fwrite(src[i], 1, F[i].sz, o); fclose(o); }
+            printf("stage %u\n", rd32(&m2.cpu, 0x517ae0));
+        }
         fflush(stdout);
     }
     free(px);
@@ -87,8 +107,46 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 /* test runs: M2_SCRIPT="first-last:input,..." holds an input over a frame range
  * (coin, start, punch, kick, throttle, brake, left, right) */
+/* test runs: M2_POKE="addr=value@first-last,..." (hex addr/value, decimal frames) holds a 32-bit word in
+ * main-board memory over a frame range, e.g. the stage number for asset capture */
+static void script_pokes(void)
+{
+    static const char *s;
+    static int checked;
+    if (!checked) { checked = 1; s = getenv("M2_POKE"); }
+    if (!s) return;
+    const char *p = s;
+    while (*p) {
+        unsigned a = 0, v = 0;
+        unsigned long long f0 = 0, f1 = 0;
+        int n = 0;
+        if (sscanf(p, "%x=%x@%llu-%llu%n", &a, &v, &f0, &f1, &n) < 4) break;
+        p += n;
+        if (*p == ',') p++;
+        if (m2.frame >= f0 && m2.frame <= f1) wr32(&m2.cpu, a, v);
+    }
+}
+
+static void sky_log(void)   /* capture: camera angles vs tile scroll registers */
+{
+    static int on = -1;
+    if (on < 0) on = getenv("M2_SKYLOG") != NULL;
+    if (!on) return;
+    const uint16_t *t = (const uint16_t *)m2.tile_ram;
+    fprintf(stderr, "sky %llu yaw %08x pitch %08x roll %08x fx %08x fy %08x h %04x %04x %04x %04x v %04x %04x %04x %04x ls0 %04x ls2 %04x\n",
+            (unsigned long long)m2.frame, rd32(&m2.cpu, 0x577e2c), rd32(&m2.cpu, 0x577e38), rd32(&m2.cpu, 0x577e34),
+            rd32(&m2.cpu, 0x577e3c), rd32(&m2.cpu, 0x577e40), t[0x5000], t[0x5001], t[0x5002], t[0x5003],
+            t[0x5004], t[0x5005], t[0x5006], t[0x5007], t[0x4000 + 100], t[0x4400 + 100]);
+    extern uint32_t m2geo_course_cam[12];
+    fprintf(stderr, "cam %llu", (unsigned long long)m2.frame);
+    for (int i = 0; i < 12; i++) fprintf(stderr, " %08x", m2geo_course_cam[i]);
+    fprintf(stderr, "\n");
+}
+
 static void script_inputs(void)
 {
+    sky_log();
+    script_pokes();
     static const char *s;
     static int checked;
     if (!checked) { checked = 1; s = getenv("M2_SCRIPT"); }

@@ -322,8 +322,13 @@ static void comm_byte_write(uint32_t a, uint8_t v)
 }
 
 /* ---------------- geometrizer FIFO (MAME geo_w / geo_prg_w / geo_ctl1_w) ---------------- */
+uint32_t geo_chain[0x8000][4];   /* capture: return addresses of the routines that wrote each list word */
 static void push_geo(uint32_t v)
 {
+    {   /* capture */
+        uint32_t *ch = geo_chain[(m2.geo_write_start / 4) & 0x7fff], fp = m2.cpu.r[0] & ~0x3fu;
+        for (int i = 0; i < 4; i++) { ch[i] = fp ? rd32(&m2.cpu, fp + 8) : 0; fp = fp ? rd32(&m2.cpu, fp) & ~0x3fu : 0; }
+    }
     ((uint32_t *)m2.bufferram)[(m2.geo_write_start / 4) & 0x7fff] = v;
     m2.geo_write_start += 4;
 }
@@ -482,7 +487,9 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
         else t[i] = (t[i] & 0xffff0000u) | (v & 0xffff);
         return;
     }
-    if (a >= 0x12800000 && a < 0x12820000) { m2.lumaram[((a - 0x12800000) >> 2) & 0x7fff] = (uint8_t)v; return; }
+    if (a >= 0x12800000 && a < 0x12820000) {
+        m2.lumaram[((a - 0x12800000) >> 2) & 0x7fff] = (uint8_t)v; return;
+    }
     if (a >= 0x880000 && a < 0x884000) {   /* copro function port */
         tgp_push((v & 0x800fffffu) | ((((a - 0x880000) >> 4) & 0xff) << 23));
         return;

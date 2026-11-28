@@ -429,6 +429,7 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
 }
 
 int m2geo_dump_frame = -1;   /* set by the host: dump this frame's commands */
+uint32_t m2geo_course_cam[12];   /* capture */
 static int dump_left;
 
 void m2geo_parse(const M2GeoSources *src, M2Frame *out)
@@ -454,6 +455,11 @@ void m2geo_parse(const M2GeoSources *src, M2Frame *out)
             fprintf(stderr, "geo %05x op %02x:", (unsigned)((in - 1 - base) * 4), (op >> 23) & 0x1f);
             for (int k = 0; k < 12 && in + k < end; k++) fprintf(stderr, " %08x", in[k]);
             fprintf(stderr, "\n");
+        }
+        {   /* capture: keep the course camera (view matrix written by the course routine) of the last list */
+            extern uint32_t geo_chain[0x8000][4];
+            uint32_t o = (uint32_t)(in - 1 - base);
+            if (((op >> 23) & 0x1f) == 0x0b && geo_chain[o][0] == 0x9b68c) memcpy(m2geo_course_cam, in, 48);
         }
         in = geo_command(op, in, end, &done);
         if (in > end) break;
