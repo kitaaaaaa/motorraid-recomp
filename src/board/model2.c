@@ -16,6 +16,7 @@
 #define FRAME_CYCLES (CPU_HZ / 16000000.0 * 656 * 424)   /* 16 MHz pixel clock, 656 x 424 */
 
 M2 m2;
+int m2_max_detail;   /* --max-detail */
 
 /* ---------------- ROM loading ---------------- */
 static uint8_t *load_file(const char *dir, const char *name, size_t want)

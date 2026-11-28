@@ -1,9 +1,12 @@
 /* Motor Raid: windowed build. Runs the recompiled game and shows its 2D tilemap layer each frame.
- * usage: motoraid.exe [rom folder] [--no-gamma] [--scale N] [--res N|auto] [--aspect W:H]
+ * usage: motoraid.exe [rom folder] [--no-gamma] [--scale N] [--res N|auto] [--aspect W:H] [--max-detail]
  *   --scale N     window size, N x 384 lines (default 2)
  *   --res N|auto  internal resolution, N x 384 lines, or auto to match the window (default 1)
  *   --aspect W:H  widescreen, e.g. 16:9 or 21:9: the 4:3 picture is widened at the sides and HUD
  *                 elements move out to the screen edges (default: the arcade's 496x384)
+ *   --max-detail  draw the whole course every frame (no draw distance) and every other racer at full
+ *                 detail with its rider (no levels of detail), with no polygon budgets
+ *                 (patches in tools/i960recomp.py; docs/model-format.md section 12)
  *   Alt+Enter     toggles borderless fullscreen
  *   --record N    write N frames as raw bottom-up BGR (window size) to stdout, as fast as it runs,
  *                 with the sound board in step (M2_WAV=file.wav keeps its audio), then exit
@@ -242,6 +245,7 @@ int main(int argc, char **argv)
             float aw = 0, ah = 0;
             if (sscanf(argv[++i], "%f:%f", &aw, &ah) == 2 && aw > 0 && ah > 0) aspect = aw / ah;
         }
+        else if (!strcmp(argv[i], "--max-detail")) m2_max_detail = 1;
         else if (!strcmp(argv[i], "--record") && i + 1 < argc) record_frames = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--shot") && i + 2 < argc) { shot_frame = strtoull(argv[++i], NULL, 10); shot_path = argv[++i]; }
         else roms = argv[i];

@@ -209,6 +209,31 @@ Code at 0x200000+ is the game's RAM copy of prog 0xB0000 .. 0xD0000.
   window in camera space with its shading data and env normals; tools/m2selspin.py animates it with the game's
   shading (tools/m2blend.py materials, normal and point in object space) and chrome.
 
+## 12. Draw distance and levels of detail (verified, race frames on all 7 stages; `--max-detail`)
+
+The game decides per frame what to draw; the port's `--max-detail` option overrides these decisions with patches
+in the recompiled code (tools/i960recomp.py `_MAX_DETAIL`, flag `m2_max_detail`); without it the game is unchanged
+(frames byte-identical).
+- Course (0x216A70, from task 0x9B660 with the stage list 0x2990840[stage]): the course is a ring of sections
+  (stage 1: 38, stage 0: 69, stage 6: 108). Starting at the player's section it draws forward and back in turn,
+  adding each section's polygons and a per-section value, until the total reaches the task's limit (2000, 3000,
+  1500 or 250, set by the task's setup) or a step limit (200, or 2 in some modes). It marks each drawn section in
+  the table at 0x517A10; racers (0x203168) are only drawn on marked sections.
+- Stage object ring (task 0x22110): objects (player's section + k) mod n for k = 0..F and -1..-B, n at
+  0x21F5C + stage * 16 (= the section count), F and B at 0x21FC0[stage * 3 + mode] (stage 1: 3, 9 or 19).
+- Racers (loop 0x20182C): only the player's racer takes the full path: body slot 0, wheels slots 5 and 11, shadow
+  8, the 15-part rider with its motion. Every other racer goes to 0x202F60, which stores a level at racer
+  +0x350: 1 within 20 units (40 on stage 12) while the frame is under 3,199 polygons (4,265) and few racers are
+  near (body slot 1, wheels 6 and 10, a 10-part rider of models 0x72/0x80-0x88), 2 within 40, 3 within 65,
+  4 further (the 10-polygon slot 4, no rider). Off-screen racers are not drawn.
+- Polygon budgets: the frame's polygon count (0x518F90) also stops the trackside rows at 0x216CD0 (5,000).
+- `--max-detail`: every course section once (no limit; n / 2 steps forward, the rest back), the whole object
+  ring once, every racer on the player's path, 0x202F60 at level 1 where it is still called, no polygon budget.
+  Measured: stage 1 draws 38 of 38 sections and ring objects (normally 10-14 and 19), 10 full racers with riders;
+  gameplay unchanged (same timer, positions and speed at frames 3000 and 5000). Off-screen culling stays.
+- Not patched: two budget checks the game never reaches (0x2169E8, 0x4EC30); small per-racer markers (model 0x0C)
+  drawn by task 0x22110 within a distance.
+
 ## 11. Open
 
 - Which part of a stage list the game draws per frame.
