@@ -16,7 +16,8 @@
 #define FRAME_CYCLES (CPU_HZ / 16000000.0 * 656 * 424)   /* 16 MHz pixel clock, 656 x 424 */
 
 M2 m2;
-int m2_max_detail;   /* --max-detail */
+int m2_max_detail;   /* no levels of detail (--max-detail, graphics menu) */
+int m2_inf_draw;     /* no draw distance (--max-detail, graphics menu) */
 int m2_segal_unlocked, m2_segal_done;   /* settings menu SEGAL option; the patch in tools/i960recomp.py */
 int m2_alt_color;   /* settings menu BIKE COLOR option (the CPU-colour code); tools/i960recomp.py */
 

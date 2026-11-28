@@ -20,5 +20,8 @@ void m2video_frame(const M2Video *in, int win_w, int win_h);
  * aspect: shape it is shown at (0 = square pixels); res: internal scale of the 384-line grid
  * (0 = follow the window size). Call before m2video_init. */
 void m2video_config(int wide_w, float aspect, int res);
+/* graphics options: dither 0 = off (translucent polygons blended 50%), 1 = original (checkerboard in native
+ * pixels), 2 = scaled (checkerboard in output pixels); filter 0 = nearest texels, 1 = the hardware bilinear */
+void m2video_options(int dither, int filter);
 
 #endif

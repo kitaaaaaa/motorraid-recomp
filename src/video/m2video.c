@@ -126,6 +126,7 @@ static const char *kPolyFs =
     "layout(std430, binding = 8) readonly buffer Luma { uint LU[]; };\n"
     "uniform usampler2D uPal, uXlat;\n"
     "uniform int uGamma, uRes, uEx;\n"
+    "uniform int uDither, uFilter;   /* dither 0 off (blend), 1 native pixels, 2 output pixels; filter 0 nearest */\n"
     "uniform int uLog2[128];\n"
     "int texw, texh, texx, texy, wrapx, wrapy, mirx, miry, sheet0, utexminlod, utexx, utexy;\n"
     "uint sheetWord(int s, uint i) { return s == 0 ? T0[i] : T1[i]; }\n"
@@ -153,6 +154,7 @@ static const char *kPolyFs =
     "    if (miry != 0 && (uint(v) & (th << 8)) != 0u) v = ~v;\n"
     "    u -= 0x80; v -= 0x80;\n"
     "    uint uf = uint(u) & 0xffu, vf = uint(v) & 0xffu;\n"
+    "    if (uFilter == 0) { uf = uf >= 0x80u ? 0x100u : 0u; vf = vf >= 0x80u ? 0x100u : 0u; }\n"
     "    uint u0 = uint(u >> 8) & (tw - 1u), u1 = (u0 + 1u) & (tw - 1u);\n"
     "    uint v0 = uint(v >> 8) & (th - 1u), v1 = (v0 + 1u) & (th - 1u);\n"
     "    if (wrapx == 0 && u1 == 0u) { if (uf >= 0x80u) { u0 = u1; u1++; uf = 0u; } else { u1 = u0; u0--; uf = 0x100u; } }\n"
@@ -184,7 +186,9 @@ static const char *kPolyFs =
     "    if (px.x < vp.x || px.x > vp.y || px.y < vp.z || px.y > vp.w) discard;\n"
     "    uint th0 = uint(h.x) & 0xffffu, th1 = uint(h.x) >> 16, th2 = uint(h.y) & 0xffffu, th3 = uint(h.y) >> 16;\n"
     "    uint renderer = (th0 >> 13) & 3u;\n"
-    "    if (((th0 >> 15) & 1u) != 0u && ((px.x ^ px.y) & 1) == 0) discard;\n"
+    "    bool checker = ((th0 >> 15) & 1u) != 0u;   /* the hardware translucency: every other pixel */\n"
+    "    if (checker && uDither == 1 && ((px.x ^ px.y) & 1) == 0) discard;\n"
+    "    if (checker && uDither == 2 && ((int(gl_FragCoord.x) ^ int(gl_FragCoord.y)) & 1) == 0) discard;\n"
     "    uint colorbase = (th3 >> 6) & 0x3ffu;\n"
     "    uint objluma = uint(h.z) & 0xffu;\n"
     "    uint col = texelFetch(uPal, ivec2(int(colorbase) + 0x1000, 0), 0).r;\n"
@@ -218,7 +222,7 @@ static const char *kPolyFs =
     "    }\n"
     "    vec3 c = vec3(xl(0, col, luma), xl(1, col, luma), xl(2, col, luma));\n"
     "    if (uGamma != 0) c = floor(max((c - 64.0) * 255.0 / 191.0, 0.0));\n"
-    "    oColor = vec4(c / 255.0, 1.0);\n"
+    "    oColor = vec4(c / 255.0, checker && uDither == 0 ? 0.5 : 1.0);\n"
     "}\n";
 
 /* HUD: the high-priority tiles, drawn at 496x384 into their own layer, then placed on the frame.
@@ -260,7 +264,8 @@ static struct {
     GLuint prog, vao, tiles, sheet, pal, xlat;
     GLint uSheet, uPal, uXlat, uHigh, uGamma;
     GLuint polyProg, polyVao, polyVbo, polyInfo, tex0, tex1, luma, fbo, fboTex;
-    GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, uRes, uEx;
+    GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, pDither, pFilter, uRes, uEx;
+    int dither, filter;   /* graphics options (m2video_options) */
     GLuint hudProg, hudFbo, hudTex, clsTex;
     GLint hHud, hCls, hRes, hEx;
     int wide_w, ex, res_set, res, fb_w, fb_h; float aspect;   /* frame width (native pixels), extra each side, internal scale */
@@ -341,6 +346,8 @@ int m2video_init(int gamma)
     V.pWide = glGetUniformLocation(V.polyProg, "uWide");
     V.pRes = glGetUniformLocation(V.polyProg, "uRes");
     V.pEx = glGetUniformLocation(V.polyProg, "uEx");
+    V.pDither = glGetUniformLocation(V.polyProg, "uDither");
+    V.pFilter = glGetUniformLocation(V.polyProg, "uFilter");
     V.hHud = glGetUniformLocation(V.hudProg, "uHud");
     V.hCls = glGetUniformLocation(V.hudProg, "uCls");
     V.hRes = glGetUniformLocation(V.hudProg, "uRes");
@@ -392,6 +399,7 @@ int m2video_init(int gamma)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     V.hud_px = malloc(496 * 384 * 4);
     if (!V.wide_w) m2video_config(496, 0, 1);
+    if (!V.dither && !V.filter) { V.dither = 1; V.filter = 1; }
     V.lin = calloc(1, 1024 * 1024);
     V.last_char = calloc(1, 0x80000);
     V.gamma = gamma;
@@ -434,8 +442,9 @@ static int draw_cmp(const void *a, const void *b)
 /* Widescreen: HUD polygons move with the HUD. They are the ones in a small viewport (minimap), those
  * projected from a centre point away from the middle of the screen (turbo gauge), and those nearer
  * than the scene ever comes (speedometer needle, z < 1). One drawn over a 2D HUD element moves with
- * that element (needle with the dial, grip picture with its banner); one on its own goes, like the 2D
- * elements, to the left or right edge if it lies in that part of the screen. Returns the x shift. */
+ * that element (needle with the dial, grip picture with its banner). With no 2D HUD under it, only a small
+ * viewport goes to the left or right edge (if it lies in that part of the screen); full-screen 3D stays.
+ * Returns the x shift. */
 /* screen bounds of a polygon (pixels, y down); returns whether all its points are nearer than z 1 */
 static int poly_bounds(const M2Poly *p, int crtc_x, int crtc_y, float b[4])
 {
@@ -457,8 +466,8 @@ static int poly_bounds(const M2Poly *p, int crtc_x, int crtc_y, float b[4])
 /* Polygons are decided as whole models, never one by one, so a model is never split apart:
  * off-centre projections (turbo gauge, the select screens' planets) by viewport and centre, and the
  * near ones (speedometer needle, the championship screen's initials) by runs of consecutive polygons
- * in the display list with the same viewport and centre. Each member gets the group's screen bounds.
- * A near run that shares a corner with nearby far polygons is part of a bigger model and stays. */
+ * in the display list or sharing a corner, with the same viewport and centre. Each member gets the group's
+ * screen bounds. A near group that shares a corner with a polygon that is not near is scenery and stays. */
 static float *hud_gb;      /* per polygon of the frame (list order): group bounds */
 static uint8_t *hud_gin;   /* per polygon: 1 = in a group */
 static size_t hud_gcap, hud_icap;
@@ -474,20 +483,30 @@ static int same_view(const M2Poly *a, const M2Poly *b)
            a->viewport[1] == b->viewport[1] && a->viewport[2] == b->viewport[2] && a->viewport[3] == b->viewport[3];
 }
 
-static int shares_vertex(const M2Poly *a, const M2Poly *b)
-{
-    for (int i = 0; i < a->n; i++)
-        for (int k = 0; k < b->n; k++)
-            if (a->x[i] == b->x[k] && a->y[i] == b->y[k] && a->z[i] == b->z[k]) return 1;
-    return 0;
-}
-
 static void grow_bounds(float *g, const float *b)
 {
     if (b[0] < g[0]) g[0] = b[0];
     if (b[1] > g[1]) g[1] = b[1];
     if (b[2] < g[2]) g[2] = b[2];
     if (b[3] > g[3]) g[3] = b[3];
+}
+
+typedef struct { uint32_t key[3]; int poly; } HudCorner;
+static int *hud_uf;                 /* per polygon: union-find parent, -1 = not a near polygon */
+static HudCorner *hud_hash;
+static uint8_t *hud_far, *hud_gfar; /* polygon / group touches a polygon that is not near */
+static size_t hud_ucap, hud_hcap, hud_fcap, hud_gfcap;
+
+static int uf_root(int k)
+{
+    while (hud_uf[k] != k) { hud_uf[k] = hud_uf[hud_uf[k]]; k = hud_uf[k]; }
+    return k;
+}
+
+static void uf_join(int a, int b)
+{
+    a = uf_root(a); b = uf_root(b);
+    if (a != b) hud_uf[a < b ? b : a] = a < b ? a : b;
 }
 
 static void hud_groups_build(const M2Frame *f, int crtc_x, int crtc_y)
@@ -507,25 +526,64 @@ static void hud_groups_build(const M2Frame *f, int crtc_x, int crtc_y)
         for (int j = i; j < f->count; j++)
             if (hud_gin[j] == 2) { memcpy(&hud_gb[j * 4], g, sizeof g); hud_gin[j] = 1; }
     }
-    /* near: runs of consecutive near polygons with the same viewport and centre */
-    for (int i = 0; i < f->count;) {
-        const M2Poly *p = &f->polys[i];
-        if (hud_gin[i] || p->viewport[2] - p->viewport[0] < 480 || !poly_bounds(p, crtc_x, crtc_y, b)) { i++; continue; }
-        float g[4] = { 1e9f, -1e9f, 1e9f, -1e9f };
-        int j = i;
-        while (j < f->count && !hud_gin[j] && same_view(&f->polys[j], p) && poly_bounds(&f->polys[j], crtc_x, crtc_y, b)) { grow_bounds(g, b); j++; }
-        /* part of a model that also has far polygons (a planet passing the camera): scenery, stays */
-        int joined = 0;
-        for (int d = 1; d <= 16 && !joined; d++) {
-            int nb[2] = { i - d, j - 1 + d };
-            for (int s = 0; s < 2 && !joined; s++) {
-                int q = nb[s];
-                if (q < 0 || q >= f->count || !same_view(&f->polys[q], p) || hud_gin[q]) continue;
-                for (int k = i; k < j && !joined; k++) joined = shares_vertex(&f->polys[q], &f->polys[k]);
+    /* near: whole models. Near polygons (all points nearer than z 1) with the same viewport and centre are
+     * joined when they come one after another in the list (the championship initials) or share a corner
+     * anywhere in the frame (one mesh); a group sharing a corner with a polygon that is not near is part of
+     * a bigger model passing the camera (a planet), scenery: it stays. */
+    int n = f->count;
+    hud_uf = grow(hud_uf, &hud_ucap, (size_t)n, sizeof(int));
+    for (int k = 0; k < n; k++) {
+        const M2Poly *p = &f->polys[k];
+        int cand = !hud_gin[k] && p->viewport[2] - p->viewport[0] >= 480 && poly_bounds(p, crtc_x, crtc_y, b);
+        hud_uf[k] = cand ? k : -1;
+        if (cand && k > 0 && hud_uf[k - 1] >= 0 && same_view(&f->polys[k - 1], p)) uf_join(k - 1, k);
+    }
+    /* corners: a hash of every full-viewport polygon corner (exact camera-space floats) */
+    size_t hn = 1;
+    while (hn < (size_t)n * 16) hn <<= 1;
+    hud_hash = grow(hud_hash, &hud_hcap, hn, sizeof(HudCorner));
+    memset(hud_hash, 0xff, hn * sizeof(HudCorner));
+    hud_far = grow(hud_far, &hud_fcap, (size_t)n, 1);
+    memset(hud_far, 0, (size_t)n);
+    for (int k = 0; k < n; k++) {
+        const M2Poly *p = &f->polys[k];
+        if (p->viewport[2] - p->viewport[0] < 480 || (hud_gin[k] && hud_uf[k] < 0)) continue;
+        for (int v = 0; v < p->n; v++) {
+            uint32_t key[3];
+            memcpy(&key[0], &p->x[v], 4); memcpy(&key[1], &p->y[v], 4); memcpy(&key[2], &p->z[v], 4);
+            uint32_t hsh = (key[0] * 73856093u) ^ (key[1] * 19349663u) ^ (key[2] * 83492791u) ^ (uint32_t)(p->center[0] * 2654435761u);
+            for (size_t h = hsh & (hn - 1);; h = (h + 1) & (hn - 1)) {
+                HudCorner *c = &hud_hash[h];
+                if (c->poly < 0) { memcpy(c->key, key, sizeof key); c->poly = k; break; }
+                if (memcmp(c->key, key, sizeof key) || !same_view(&f->polys[c->poly], p)) continue;
+                int a = c->poly, ca = hud_uf[a] >= 0, cb = hud_uf[k] >= 0;
+                if (ca && cb) uf_join(a, k);
+                else if (ca && !hud_gin[k]) hud_far[a] = 1;
+                else if (cb && !hud_gin[a]) hud_far[k] = 1;
+                break;
             }
         }
-        for (int k = i; k < j; k++) { memcpy(&hud_gb[k * 4], g, sizeof g); hud_gin[k] = joined ? 3 : 1; }
-        i = j;
+    }
+    /* each group: its screen extent, and whether any member touches a far polygon */
+    hud_gfar = grow(hud_gfar, &hud_gfcap, (size_t)n, 1);
+    memset(hud_gfar, 0, (size_t)n);
+    for (int k = 0; k < n; k++) {
+        if (hud_uf[k] < 0) continue;
+        int r = uf_root(k);
+        if (r == k) { float *g = &hud_gb[r * 4]; g[0] = g[2] = 1e9f; g[1] = g[3] = -1e9f; }
+    }
+    for (int k = 0; k < n; k++) {
+        if (hud_uf[k] < 0) continue;
+        int r = uf_root(k);
+        poly_bounds(&f->polys[k], crtc_x, crtc_y, b);
+        grow_bounds(&hud_gb[r * 4], b);
+        if (hud_far[k]) hud_gfar[r] = 1;
+    }
+    for (int k = 0; k < n; k++) {
+        if (hud_uf[k] < 0) continue;
+        int r = uf_root(k);
+        if (r != k) memcpy(&hud_gb[k * 4], &hud_gb[r * 4], 4 * sizeof(float));
+        hud_gin[k] = hud_gfar[r] ? 3 : 1;
     }
 }
 
@@ -556,8 +614,12 @@ static int hud_poly_shift(const M2Poly *p, int idx, int crtc_x, int crtc_y)
     int best = 0;
     for (int k = 1; k < 4; k++) if (votes[k] > votes[best]) best = k;
     if (votes[best] > 0) return best == 1 ? -V.ex : best == 3 ? V.ex : 0;
-    if (x1 <= 208) return -V.ex;
-    if (x0 >= 288) return V.ex;
+    /* nothing of the 2D HUD under it: a small viewport (the minimap) still goes to its side of the screen;
+     * full-screen 3D stays where the game put it (a model close to the camera, as in the ending, is scenery) */
+    if (p->viewport[2] - p->viewport[0] < 480) {
+        if (x1 <= 208) return -V.ex;
+        if (x0 >= 288) return V.ex;
+    }
     return 0;
 }
 
@@ -605,6 +667,12 @@ static int build_polygons(const M2Video *in)
     return (int)nv;
 }
 
+void m2video_options(int dither, int filter)
+{
+    V.dither = dither;
+    V.filter = filter;
+}
+
 void m2video_config(int wide_w, float aspect, int res)
 {
     V.aspect = aspect > 0 ? aspect : (float)((wide_w < 496 ? 496 : wide_w) / 384.0);
@@ -629,12 +697,29 @@ static void classify_hud(void)
     for (int y = 0; y < 384; y++)
         for (int x = 0; x < 496; x++)
             if (V.hud_px[(y * 496 + x) * 4 + 3]) V.occ[y >> 3][x >> 3] = 1;
+    /* A cell shown unchanged since the last frame keeps an edge side it had (the map stays put when TIME
+     * EXTENDED flashes next to it); every other cell is grouped only with other such cells (up to 3 apart)
+     * and placed by its group's extent, so new or changing art (a tutorial banner) moves as a whole. */
+    static uint8_t prev_px[496 * 384 * 4], keep[48][62];
+    for (int cy = 0; cy < 48; cy++)
+        for (int cx = 0; cx < 62; cx++) {
+            keep[cy][cx] = 0;
+            uint8_t m = V.prev_cls[cy][cx];
+            if (!V.occ[cy][cx] || (m != 1 && m != 3)) continue;
+            int same = 1;
+            for (int y = cy * 8; same && y < cy * 8 + 8; y++) {
+                int x0 = cx * 8, n = (cx * 8 + 8 > 496 ? 496 - x0 : 8) * 4;
+                same = !memcmp(&V.hud_px[(y * 496 + x0) * 4], &prev_px[(y * 496 + x0) * 4], (size_t)n);
+            }
+            if (same) { keep[cy][cx] = 1; V.cls[cy][cx] = m; }
+        }
+    memcpy(prev_px, V.hud_px, sizeof prev_px);
     static uint8_t seen[48][62];
     memset(seen, 0, sizeof seen);
     static int16_t members[48 * 62][2];
     for (int cy = 0; cy < 48; cy++)
         for (int cx = 0; cx < 62; cx++) {
-            if (!V.occ[cy][cx] || seen[cy][cx]) continue;
+            if (!V.occ[cy][cx] || keep[cy][cx] || seen[cy][cx]) continue;
             int sp = 0, nm = 0, x0 = cx, x1 = cx;
             seen[cy][cx] = 1;
             stack[sp][0] = (int16_t)cx; stack[sp][1] = (int16_t)cy; sp++;
@@ -647,7 +732,7 @@ static void classify_hud(void)
                 for (int dy = -3; dy <= 3; dy++)
                     for (int dx = -3; dx <= 3; dx++) {
                         int nx = px + dx, ny = py + dy;
-                        if (nx < 0 || nx >= 62 || ny < 0 || ny >= 48 || !V.occ[ny][nx] || seen[ny][nx]) continue;
+                        if (nx < 0 || nx >= 62 || ny < 0 || ny >= 48 || !V.occ[ny][nx] || keep[ny][nx] || seen[ny][nx]) continue;
                         seen[ny][nx] = 1;
                         stack[sp][0] = (int16_t)nx; stack[sp][1] = (int16_t)ny; sp++;
                     }
@@ -656,23 +741,7 @@ static void classify_hud(void)
             uint8_t k = 2;
             if (x1 * 8 + 8 <= 208) k = 1;
             else if (x0 * 8 >= 288) k = 3;
-            /* An edge element shown last frame stays at its edge when something new comes near enough to
-             * join it (the map and the flashing TIME EXTENDED): its cells keep their side, the others are
-             * placed by their own extent. */
-            int kept = 0, nx0 = 62, nx1 = -1;
-            for (int i = 0; i < nm; i++) {
-                int mx = members[i][0], my = members[i][1];
-                uint8_t m = V.prev_cls[my][mx];
-                if ((m == 1 || m == 3) && m != k) kept++;
-                else { if (mx < nx0) nx0 = mx; if (mx > nx1) nx1 = mx; }
-            }
-            uint8_t kn = k;
-            if (kept && nx1 >= 0) { kn = 2; if (nx1 * 8 + 8 <= 208) kn = 1; else if (nx0 * 8 >= 288) kn = 3; }
-            for (int i = 0; i < nm; i++) {
-                int mx = members[i][0], my = members[i][1];
-                uint8_t m = V.prev_cls[my][mx];
-                V.cls[my][mx] = kept && (m == 1 || m == 3) && m != k ? m : kn;
-            }
+            for (int i = 0; i < nm; i++) V.cls[members[i][1]][members[i][0]] = k;
         }
     /* remember each shown cell's side for the next frame */
     for (int cy = 0; cy < 48; cy++)
@@ -777,7 +846,11 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
         glUniform2f(V.pWide, (float)V.wide_w, (float)V.ex);
         glUniform1i(V.pRes, V.res);
         glUniform1i(V.pEx, V.ex);
+        glUniform1i(V.pDither, V.dither);
+        glUniform1i(V.pFilter, V.filter);
+        if (V.dither == 0) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
         glDrawArrays(GL_TRIANGLES, 0, nv);
+        glDisable(GL_BLEND);
     }
 
     /* high-priority tiles: the HUD layer, element by element */

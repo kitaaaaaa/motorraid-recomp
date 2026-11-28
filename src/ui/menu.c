@@ -18,6 +18,7 @@
 #include "../board/model2.h"
 #include "../board/m2io.h"
 #include "../platform/input_win.h"
+#include "../video/m2video.h"
 
 
 /* ---------------- settings ---------------- */
@@ -25,7 +26,7 @@
 /* record byte k -> the live byte the game reads (copy routine 0x98760) */
 static const uint32_t kLive[16] = { 0x5194b8, 0x5194ba, 0x5194bb, 0x5194bc, 0x5194bd, 0x5194b9, 0x5194be, 0x5194bf,
                                     0x5194c4, 0x5194c5, 0x5194c7, 0x5194c0, 0x5194c1, 0x5194c2, 0x5194c3, 0x5194c6 };
-enum { REC_COIN = 0x00, REC_RACE = 0x08, REC_DIFFICULTY = 0x09, REC_ENEMY = 0x0a, REC_ADVERTISE = 0x0b, REC_ENGINE = 0x0c };
+enum { REC_COIN = 0x00, REC_COUNTRY = 0x06, REC_RACE = 0x08, REC_DIFFICULTY = 0x09, REC_ENEMY = 0x0a, REC_ADVERTISE = 0x0b, REC_ENGINE = 0x0c };
 enum { COIN_DEFAULT = 11, COIN_FREE_PLAY = 26 };   /* coin/credit setting: factory default, FREE PLAY */
 
 static uint8_t *ram(uint32_t a) { return m2.workram + (a - 0x500000u); }
@@ -48,6 +49,7 @@ static void rec_set(int k, int v)
     *ram(0x518ff0u + 0x10 + k) = (uint8_t)v;
     *ram(0x518ff0u + 0x34 + k) = (uint8_t)v;
     if (k == REC_RACE) { uint32_t m = (uint32_t)v & 1; memcpy(ram(0x518f00u), &m, 4); }   /* the game's long-race flag (0x13BB0) */
+    if (k == REC_COUNTRY) { uint32_t m = (uint32_t)v; memcpy(ram(0x518ef0u), &m, 4); }   /* the game's region (0x13BB0) */
     uint8_t *e = m2io_eeprom();
     if (memcmp(e, "S32A", 4) || e[4] != 0x92 || e[5] != 0xbc) return;   /* not written by the game yet */
     e[0x10 + k] = (uint8_t)v;
@@ -62,13 +64,15 @@ static void rec_set(int k, int v)
 }
 
 static const char *port_ini;
+static int g_dither = 1, g_filter = 1;   /* graphics: dither 0 off, 1 original, 2 scaled; texture filter 0 off, 1 on */
 
 static void port_save(void)
 {
     FILE *f = fopen(port_ini, "w");
     if (!f) return;
-    fprintf(f, "# Motor Raid port options (the arcade settings are in the EEPROM file)\nsegal_unlocked=%d\nalt_color=%d\n",
-            m2_segal_unlocked, m2_alt_color);
+    fprintf(f, "# Motor Raid port options (the arcade settings are in the EEPROM file)\nsegal_unlocked=%d\nalt_color=%d\n"
+            "# graphics\nmax_detail=%d\ninfinite_draw=%d\ndither=%d\ntexture_filter=%d\n",
+            m2_segal_unlocked, m2_alt_color, m2_max_detail, m2_inf_draw, g_dither, g_filter);
     fclose(f);
 }
 
@@ -76,13 +80,18 @@ void menu_init(const char *path)
 {
     port_ini = path;
     FILE *f = fopen(path, "r");
-    if (!f) return;
+    if (!f) { m2video_options(g_dither, g_filter); return; }
     char line[128];
     int v;
     while (fgets(line, sizeof line, f))
         if (sscanf(line, "segal_unlocked=%d", &v) == 1) m2_segal_unlocked = v != 0;
         else if (sscanf(line, "alt_color=%d", &v) == 1) m2_alt_color = v != 0;
+        else if (sscanf(line, "max_detail=%d", &v) == 1) m2_max_detail = v != 0;
+        else if (sscanf(line, "infinite_draw=%d", &v) == 1) m2_inf_draw = v != 0;
+        else if (sscanf(line, "dither=%d", &v) == 1) g_dither = v < 0 || v > 2 ? 1 : v;
+        else if (sscanf(line, "texture_filter=%d", &v) == 1) g_filter = v != 0;
     fclose(f);
+    m2video_options(g_dither, g_filter);
 }
 
 /* ---------------- items ---------------- */
@@ -91,14 +100,19 @@ static const char *kDifficulty[] = { "VERY EASY", "EASY", "NORMAL", "HARD", "VER
 static const char *kEnemy[] = { "NORMAL", "STRONG" };
 static const char *kEngine[] = { "STANDARD", "HALF" };
 static const char *kOnOff[] = { "OFF", "ON" };
+static const char *kCountry[] = { "JAPAN", "USA", "EXPORT", "AUSTRALIA", "KOREA" };
 static const char *kSegal[] = { "LOCKED", "UNLOCKED" };
 static const char *kColor[] = { "NORMAL", "ALTERNATE" };
+static const char *kDetail[] = { "ORIGINAL", "MAXIMUM" };
+static const char *kDraw[] = { "ORIGINAL", "INFINITE" };
+static const char *kDither[] = { "OFF", "ORIGINAL", "SCALED" };
 static char kRaceText[22][12];
 static const char *kRace[22];
 
-enum { I_REC, I_FREEPLAY, I_SEGAL, I_COLOR, I_DEFAULTS, I_CLOSE };
+enum { I_REC, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
 typedef struct { const char *label, *help; int kind, rec, n; const char **names; } Item;
 static const Item kItems[] = {
+    { "LANGUAGE", "Region (test menu COUNTRY): text now, coin rules at the next start", I_REC, REC_COUNTRY, 5, kCountry },
     { "DIFFICULTY", "How hard the game is (test menu: GAME DIFFICULTY)", I_REC, REC_DIFFICULTY, 5, kDifficulty },
     { "RACE MODE", "Race length: STANDARD, LONG or a set number of laps", I_REC, REC_RACE, 22, kRace },
     { "ENEMY LEVEL", "How strong the other racers are", I_REC, REC_ENEMY, 2, kEnemy },
@@ -107,10 +121,19 @@ static const Item kItems[] = {
     { "FREE PLAY", "Start without coins", I_FREEPLAY, REC_COIN, 2, kOnOff },
     { "SEGAL", "Port option: the bonus course's code counts as entered", I_SEGAL, 0, 2, kSegal },
     { "BIKE COLOR", "Port option: your bike in the CPU racers' colours (next race)", I_COLOR, 0, 2, kColor },
-    { "RESTORE DEFAULTS", "Factory settings for everything above", I_DEFAULTS, 0, 0, NULL },
+    { "GRAPHICS", "Detail, draw distance, dither and texture filtering", I_GRAPHICS, 0, 0, NULL },
+    { "RESTORE DEFAULTS", "Factory settings for the game options above (not graphics)", I_DEFAULTS, 0, 0, NULL },
     { "CLOSE", "Back to the game", I_CLOSE, 0, 0, NULL },
 };
 enum { NITEMS = sizeof kItems / sizeof kItems[0] };
+static const Item kGfx[] = {
+    { "DETAIL", "MAXIMUM: every racer at full detail (no levels of detail)", I_DETAIL, 0, 2, kDetail },
+    { "DRAW DISTANCE", "INFINITE: the whole course and its objects every frame", I_DRAW, 0, 2, kDraw },
+    { "DITHER", "Translucent polygons: OFF blends, ORIGINAL arcade pixels, SCALED fine", I_DITHER, 0, 3, kDither },
+    { "TEXTURE FILTER", "ON: the hardware's bilinear filtering; OFF: sharp texels", I_FILTER, 0, 2, kOnOff },
+    { "BACK", "Back to the settings", I_BACK, 0, 0, NULL },
+};
+enum { NGFX = sizeof kGfx / sizeof kGfx[0] };
 
 static int item_get(const Item *it)
 {
@@ -119,6 +142,10 @@ static int item_get(const Item *it)
     case I_FREEPLAY: return rec_get(REC_COIN) == COIN_FREE_PLAY;
     case I_SEGAL: return m2_segal_unlocked;
     case I_COLOR: return m2_alt_color;
+    case I_DETAIL: return m2_max_detail;
+    case I_DRAW: return m2_inf_draw;
+    case I_DITHER: return g_dither;
+    case I_FILTER: return g_filter;
     }
     return 0;
 }
@@ -130,11 +157,16 @@ static void item_set(const Item *it, int v)
     case I_FREEPLAY: rec_set(REC_COIN, v ? COIN_FREE_PLAY : COIN_DEFAULT); break;
     case I_SEGAL: m2_segal_unlocked = v; port_save(); break;
     case I_COLOR: m2_alt_color = v; if (v) m2.workram[0x17168] |= 4; else m2.workram[0x17168] &= (uint8_t)~4; port_save(); break;
+    case I_DETAIL: m2_max_detail = v; port_save(); break;
+    case I_DRAW: m2_inf_draw = v; port_save(); break;
+    case I_DITHER: g_dither = v; m2video_options(g_dither, g_filter); port_save(); break;
+    case I_FILTER: g_filter = v; m2video_options(g_dither, g_filter); port_save(); break;
     }
 }
 
 static void defaults(void)
 {
+    rec_set(REC_COUNTRY, 0);
     rec_set(REC_DIFFICULTY, 2);
     rec_set(REC_RACE, 0);
     rec_set(REC_ENEMY, 0);
@@ -304,7 +336,7 @@ static void text_shadow(float x, float y, const char *s, float px, const float *
     text(x, y, s, px, c);
 }
 
-static void draw_menu(int w, int h, int sel, float t)
+static void draw_menu(int w, int h, const Item *items, int n, const char *title, int sel, float t)
 {
     static const float dim[4] = { 0, 0, 0, 0.6f }, panel[4] = { 0.05f, 0.05f, 0.07f, 0.93f },
         orange[4] = { 1.0f, 0.42f, 0.0f, 1 }, red[4] = { 0.78f, 0.08f, 0.04f, 1 }, white[4] = { 1, 1, 1, 1 },
@@ -312,26 +344,27 @@ static void draw_menu(int w, int h, int sel, float t)
     G.nv = 0;
     float s = h / 768.0f;
     if (w / 1024.0f < s) s = w / 1024.0f;
-    float pw = 820 * s, row = 50 * s, ph = 150 * s + row * NITEMS + 70 * s;
+    float pw = 820 * s, row = 44 * s, ph = 150 * s + row * n + 70 * s;
     float px0 = (w - pw) / 2, py0 = (h - ph) / 2, px1 = px0 + pw, py1 = py0 + ph;
     rect(0, 0, (float)w, (float)h, dim);
     rect(px0, py0, px1, py1, panel);
     /* header: orange banner with the title */
     slant(px0, py0 + 24 * s, px0 + pw * 0.62f, py0 + 92 * s, 22 * s, orange);
     rect(px0, py0 + 92 * s, px1, py0 + 96 * s, orange);
-    text_shadow(px0 + 40 * s, py0 + 32 * s, "SETTINGS", 50 * s, white);
+    text_shadow(px0 + 40 * s, py0 + 32 * s, title, 50 * s, white);
     text(px0 + pw * 0.66f, py0 + 52 * s, "MOTOR RAID", 26 * s, grey);
     float y = py0 + 130 * s;
-    for (int i = 0; i < NITEMS; i++, y += row) {
-        const Item *it = &kItems[i];
+    for (int i = 0; i < n; i++, y += row) {
+        const Item *it = &items[i];
         int on = i == sel;
         if (on) {
             float pulse = 0.85f + 0.15f * (float)sin(t * 6.0);
             float c[4] = { red[0] * pulse, red[1], red[2], 1 };
             slant(px0 + 20 * s, y, px1 - 40 * s, y + row - 6 * s, 14 * s, c);
-        } else if (i < NITEMS - 1) rect(px0 + 40 * s, y + row - 4 * s, px1 - 40 * s, y + row - 3 * s, line);
+        } else if (i < n - 1) rect(px0 + 40 * s, y + row - 4 * s, px1 - 40 * s, y + row - 3 * s, line);
         float ty = y + (row - 6 * s - 30 * s) / 2 - 2 * s;
         text_shadow(px0 + 56 * s, ty, it->label, 30 * s, on ? white : grey);
+        if (it->kind == I_GRAPHICS) text_shadow(px1 - 78 * s, ty, ">", 30 * s, on ? white : grey);
         if (it->n) {
             const char *v = it->names[item_get(it)];
             float vw = text_w(v, 30 * s), vx = px1 - 90 * s - vw;
@@ -344,8 +377,8 @@ static void draw_menu(int w, int h, int sel, float t)
     }
     /* help line */
     rect(px0, py1 - 62 * s, px1, py1 - 60 * s, line);
-    text(px0 + 40 * s, py1 - 50 * s, kItems[sel].help, 22 * s, grey);
-    const char *keys = "UP/DOWN  LEFT/RIGHT  F1 OR ESC: CLOSE";
+    text(px0 + 40 * s, py1 - 50 * s, items[sel].help, 22 * s, grey);
+    const char *keys = items == kGfx ? "UP/DOWN  LEFT/RIGHT  ESC: BACK  F1: CLOSE" : "UP/DOWN  LEFT/RIGHT  F1 OR ESC: CLOSE";
     text(px1 - 40 * s - text_w(keys, 18 * s), py1 - 24 * s, keys, 18 * s, grey);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -377,6 +410,8 @@ void menu_poll(HWND hwnd, HDC dc, void (*redraw)(int w, int h))
     prev = nav;
     if (!(pressed & NAV_MENU) || !gfx_init()) return;
     int sel = 0, open = 1, hold = 0;
+    const Item *items = kItems;
+    int n = NITEMS;
     unsigned last = nav;
     LARGE_INTEGER f, t0, now;
     QueryPerformanceFrequency(&f);
@@ -392,9 +427,9 @@ void menu_poll(HWND hwnd, HDC dc, void (*redraw)(int w, int h))
         else hold = 0;
         last = nav;
         if (open) {
-            const Item *it = &kItems[sel];
-            if (p & NAV_UP) sel = (sel + NITEMS - 1) % NITEMS;
-            if (p & NAV_DOWN) sel = (sel + 1) % NITEMS;
+            const Item *it = &items[sel];
+            if (p & NAV_UP) sel = (sel + n - 1) % n;
+            if (p & NAV_DOWN) sel = (sel + 1) % n;
             if (it->n && (p & (NAV_LEFT | NAV_RIGHT))) {
                 int v = item_get(it) + ((p & NAV_RIGHT) ? 1 : -1);
                 item_set(it, (v + it->n) % it->n);
@@ -402,16 +437,21 @@ void menu_poll(HWND hwnd, HDC dc, void (*redraw)(int w, int h))
             if (p & NAV_OK) {
                 if (it->kind == I_DEFAULTS) defaults();
                 else if (it->kind == I_CLOSE) open = 0;
+                else if (it->kind == I_GRAPHICS) { items = kGfx; n = NGFX; sel = 0; p = 0; }
+                else if (it->kind == I_BACK) p = NAV_BACK;
                 else if (it->n) item_set(it, (item_get(it) + 1) % it->n);
             }
-            if (p & (NAV_MENU | NAV_BACK)) open = 0;
+            if ((p & NAV_BACK) && items == kGfx) {
+                items = kItems; n = NITEMS;
+                for (sel = 0; kItems[sel].kind != I_GRAPHICS; sel++) {}
+            } else if (p & (NAV_MENU | NAV_BACK)) open = 0;
         }
         RECT r;
         GetClientRect(hwnd, &r);
         int w = r.right - r.left, h = r.bottom - r.top;
         redraw(w, h);
         QueryPerformanceCounter(&now);
-        if (open) draw_menu(w, h, sel, (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart);
+        if (open) draw_menu(w, h, items, n, items == kGfx ? "GRAPHICS" : "SETTINGS", sel, (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart);
         SwapBuffers(dc);
         Sleep(15);
     }

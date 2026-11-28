@@ -4,7 +4,8 @@
  *   --res N|auto  internal resolution, N x 384 lines, or auto to match the window (default 1)
  *   --aspect W:H  widescreen, e.g. 16:9 or 21:9: the 4:3 picture is widened at the sides and HUD
  *                 elements move out to the screen edges (default: the arcade's 496x384)
- *   --max-detail  draw the whole course every frame (no draw distance) and every other racer at full
+ *   --max-detail  for this run, both graphics options (F1 > GRAPHICS): draw the whole course every frame
+ *                 (no draw distance) and every other racer at full
  *                 detail with its rider (no levels of detail), with no polygon budgets
  *                 (patches in tools/i960recomp.py; docs/model-format.md section 12)
  *   Alt+Enter     toggles borderless fullscreen
@@ -39,6 +40,7 @@ static LARGE_INTEGER freq, next_tick;
 static double frame_ticks;
 static uint64_t shot_frame;
 static const char *shot_path;
+static int max_detail_arg;     /* --max-detail: both graphics options on for this run */
 static uint64_t record_frames;   /* --record N: raw frames to stdout, unpaced, sound in lockstep */
 
 /* --shot: save the back buffer as a 24-bit BMP, then exit */
@@ -257,7 +259,7 @@ int main(int argc, char **argv)
             float aw = 0, ah = 0;
             if (sscanf(argv[++i], "%f:%f", &aw, &ah) == 2 && aw > 0 && ah > 0) aspect = aw / ah;
         }
-        else if (!strcmp(argv[i], "--max-detail")) m2_max_detail = 1;
+        else if (!strcmp(argv[i], "--max-detail")) max_detail_arg = 1;
         else if (!strcmp(argv[i], "--record") && i + 1 < argc) record_frames = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--shot") && i + 2 < argc) { shot_frame = strtoull(argv[++i], NULL, 10); shot_path = argv[++i]; }
         else roms = argv[i];
@@ -291,6 +293,7 @@ int main(int argc, char **argv)
     { extern int m2geo_trace_frame; const char *d = getenv("M2_GEOTRACE"); if (d) m2geo_trace_frame = atoi(d); }   /* capture */
     m2_init(roms, "nvram/motoraid_eeprom.bin");
     menu_init("nvram/motoraid_port.ini");
+    if (max_detail_arg) m2_max_detail = m2_inf_draw = 1;
     if (record_frames) _setmode(_fileno(stdout), _O_BINARY);
     if (!snd_start(roms, !record_frames)) fprintf(stderr, "sound board failed to start; running without sound\n");
     m2.on_frame = on_frame;
