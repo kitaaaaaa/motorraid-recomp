@@ -21,6 +21,14 @@ typedef ptrdiff_t GLintptr;
 #define GL_R16UI 0x8234
 #define GL_RED_INTEGER 0x8D94
 #define GL_FRAMEBUFFER_SRGB 0x8DB9
+#define GL_ARRAY_BUFFER 0x8892
+#define GL_STREAM_DRAW 0x88E0
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_RGBA8 0x8058
 
 #define GLFUNCS(X) \
     X(GLuint, glCreateShader, (GLenum t)) \
@@ -45,7 +53,7 @@ typedef ptrdiff_t GLintptr;
     X(void, glBindBufferBase, (GLenum t, GLuint i, GLuint b)) \
     X(void, glGenVertexArrays, (GLsizei n, GLuint *a)) \
     X(void, glBindVertexArray, (GLuint a)) \
-    X(void, glActiveTexture, (GLenum t))
+    X(void, glActiveTexture, (GLenum t))     X(void, glVertexAttribPointer, (GLuint i, GLint n, GLenum t, GLboolean norm, GLsizei stride, const void *p))     X(void, glEnableVertexAttribArray, (GLuint i))     X(void, glGenFramebuffers, (GLsizei n, GLuint *f))     X(void, glBindFramebuffer, (GLenum t, GLuint f))     X(void, glFramebufferTexture2D, (GLenum t, GLenum a, GLenum tt, GLuint tex, GLint level))     X(GLenum, glCheckFramebufferStatus, (GLenum t))     X(void, glBlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield m, GLenum f))     X(void, glUniform1iv, (GLint l, GLsizei n, const GLint *v))
 
 #define GLDECL(ret, name, args) typedef ret (APIENTRY *PFN_##name) args; extern PFN_##name name;
 GLFUNCS(GLDECL)

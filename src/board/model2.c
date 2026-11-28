@@ -52,6 +52,12 @@ static void load_roms(const char *dir)
     for (int i = 1; i < 8; i++) memcpy(m2.data + 0x1800000 + i * 0x100000, m2.data + 0x1800000, 0x100000);
     m2.copro_data = calloc(1, 0x800000);
     load32_word(m2.copro_data, dir, "epr-20011.28", "epr-20012.29", 0x100000);
+    m2.polygon_rom = calloc(1, 0x2000000);
+    load32_word((uint8_t *)m2.polygon_rom + 0x0000000, dir, "mpr-20023.16", "mpr-20026.20", 0x400000);
+    load32_word((uint8_t *)m2.polygon_rom + 0x0800000, dir, "mpr-20024.17", "mpr-20027.21", 0x400000);
+    load32_word((uint8_t *)m2.polygon_rom + 0x1000000, dir, "mpr-20025.18", "mpr-20028.22", 0x400000);
+    m2.texture_rom = calloc(1, 0x1000000);
+    load32_word((uint8_t *)m2.texture_rom, dir, "mpr-20022.25", "mpr-20021.24", 0x400000);
     m2.tgp_tables = calloc(1, 0x40000);
     load32_word(m2.tgp_tables, dir, "opr-14742a.45", "opr-14743a.46", 0x20000);
 }
@@ -81,6 +87,7 @@ static void stub_count(uint32_t a, int write)
 }
 
 /* ---------------- TGP (copro) ---------------- */
+int tgp_trace;   /* lines of FIFO traffic still to print (set by the host) */
 static uint32_t fin[1 << 16], fout[1 << 16];
 static uint32_t fin_r, fin_w, fout_r, fout_w;
 #define FIFO_N(r, w) ((w) - (r))
@@ -93,18 +100,33 @@ bool tgp_fifo_in_pop(TGP *s, uint32_t *v)
     return true;
 }
 uint32_t tgp_rf_read(TGP *s, unsigned i) { (void)s; (void)i; return 0; }
+static uint32_t table(uint32_t i) { uint32_t v; memcpy(&v, m2.tgp_tables + 4 * (i & 0xffff), 4); return v; }
+static void tgp_dump(TGP *s)   /* debug: TGP pointers and non-zero data RAM */
+{
+    fprintf(stderr, "  x0 %04x b0 %04x x1 %04x b1 %04x i0 %04x i1 %04x ram[7] %08x bank %08x\n",
+            s->x0, s->b0, s->x1, s->b1, s->i0, s->i1, s->ram[7], m2.tgp_bank);
+    for (int r = 0; r < 0x400; r += 8) {
+        int nz = 0;
+        for (int k = 0; k < 8; k++) nz |= s->ram[r + k] != 0;
+        if (!nz) continue;
+        fprintf(stderr, "  ram %03x:", r);
+        for (int k = 0; k < 8; k++) fprintf(stderr, " %08x", s->ram[r + k]);
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "  table[0..3] %08x %08x %08x %08x, table[0x1000] %08x\n", table(0), table(1), table(2), table(3), table(0x1000));
+}
 void tgp_rf_write(TGP *s, unsigned i, uint32_t v)
 {
-    (void)s;
-    if (i == 2) fout[fout_w++ & 0xffff] = v;
-    else if (i == 3) m2.tgp_bank = v;
+    if (i == 2) { fout[fout_w++ & 0xffff] = v; m2.tgp_out++; if (v) m2.tgp_out_nz++;
+        if (tgp_trace > 0) { static int dumped; tgp_trace--; fprintf(stderr, "tgp out %08x  (%g)\n", v, (double)*(float *)&v); if (!dumped++) tgp_dump(s); } }
+    else if (i == 3) { m2.tgp_bank = v; m2.tgp_last_bank = v; }
 }
-static uint32_t table(uint32_t i) { uint32_t v; memcpy(&v, m2.tgp_tables + 4 * (i & 0xffff), 4); return v; }
 uint32_t tgp_io_read(TGP *s, uint16_t ea)
 {
     (void)s;
     if (m2.tgp_bank & 0xc00000) {
         uint32_t adr = (m2.tgp_bank & 0xff0000) | ea, v = 0;
+        m2.tgp_bankr++;
         if (adr & 0x800000) memcpy(&v, m2.copro_data + 4 * (adr & 0x1fffff), 4);
         else if (adr & 0x400000) memcpy(&v, m2.bufferram + 4 * (adr & 0x7fff), 4);
         return v;
@@ -152,7 +174,7 @@ void tgp_io_write(TGP *s, uint16_t ea, uint32_t v)
 {
     if (m2.tgp_bank & 0xc00000) {
         uint32_t adr = (m2.tgp_bank & 0xff0000) | ea;
-        if (adr & 0x400000) memcpy(m2.bufferram + 4 * (adr & 0x7fff), &v, 4);
+        if (adr & 0x400000) { memcpy(m2.bufferram + 4 * (adr & 0x7fff), &v, 4); m2.tgp_bankw++; }
         return;
     }
     if (ea == 0x20 || ea == 0x21) m2.sincos_base = v;
@@ -170,6 +192,8 @@ void tgp_log_badreg(TGP *s, int w, unsigned r, uint16_t pc)
 
 static void tgp_push(uint32_t v)
 {
+    m2.tgp_in++;
+    if (tgp_trace > 0) { tgp_trace--; fprintf(stderr, "tgp in  %08x  (%g)\n", v, (double)*(float *)&v); }
     fin[fin_w++ & 0xffff] = v;
     if (FIFO_N(fin_r, fin_w) > 0x8000) tgp_run(&m2.tgp, 1 << 30);
 }
@@ -233,6 +257,7 @@ static void timer_write(int i, uint32_t v)
 void m2_scheduler(I960 *c)
 {
     int64_t now = c->cycles, next = (int64_t)m2.next_vblank;
+    tgp_catch_up();   /* the TGP runs alongside the i960; keep it up to date with what was sent */
     for (int i = 0; i < 4; i++) {
         if (!m2.timerrun[i]) continue;
         int64_t due = m2.timerstart[i] + (int64_t)m2.timerorig[i];
@@ -246,6 +271,14 @@ void m2_scheduler(I960 *c)
     if (now >= (int64_t)m2.next_vblank) {
         m2.frame++;
         m2.next_vblank += FRAME_CYCLES;
+        /* 60 Hz mode or even frame: the geometrizer starts a new frame (MAME screen_vblank -> geo_parse) */
+        if ((m2.videocontrol & 1) == 0 || (m2.frame & 1) == 0) {
+            tgp_catch_up();
+            M2GeoSources src = { (const uint32_t *)m2.bufferram, m2.geo_read_start, m2.polygon_rom, 0x2000000 / 4 - 1,
+                                 m2.texture_rom, 0x1000000 / 2 - 1, m2.xlat_page[0xc000] };
+            m2geo_parse(&src, &m2.geo_frame);
+            m2.geo_frames++;
+        }
         if (m2.intena & 1) { m2.intreq |= 1; irq_update(); }
         if (m2.on_frame) m2.on_frame();
         next = (int64_t)m2.next_vblank;
@@ -279,18 +312,50 @@ static void comm_byte_write(uint32_t a, uint8_t v)
     else if (o == 0x4002) comm_fg = v & 1;
 }
 
+/* ---------------- geometrizer FIFO (MAME geo_w / geo_prg_w / geo_ctl1_w) ---------------- */
+static void push_geo(uint32_t v)
+{
+    ((uint32_t *)m2.bufferram)[(m2.geo_write_start / 4) & 0x7fff] = v;
+    m2.geo_write_start += 4;
+}
+
+static void geo_reg_write(uint32_t address, uint32_t data)
+{
+    if (address < 0x1000) {
+        if (data & 0x80000000u) {
+            push_geo((data & 0x800fffffu) | (((address >> 4) & 0x3f) << 23));
+        } else if ((address & 0xf) == 0) {
+            uint32_t r = (data & 0x000fffffu) | (((address >> 4) & 0x3f) << 23);
+            if (((address >> 4) & 0xc0) && ((address >> 4) & 0x3f) == 1)
+                r |= ((address >> 10) & 3) << 29;   /* eye mode */
+            push_geo(r);
+        }
+    } else if (address == 0x1008) m2.geo_write_start = data & 0xfffff;
+    else if (address == 0x3008) m2.geo_read_start = data & 0xfffff;
+    else if (m2.geo_badreg++ < 10) fprintf(stderr, "geo: write %08x = %08x\n", 0x800000 + address, data);
+}
+
 /* ---------------- MMIO ---------------- */
 int m2_mmio_burst(I960 *c, uint32_t a)
 {
     (void)c;
-    /* the copro FIFO port is the one non-burst device the game reads with ldl/ldq */
-    return !(a >= 0x884000 && a < 0x888000);
+    /* MAME's BURST flag: these device ranges step; registers and FIFOs see one address */
+    return (a >= 0x804000 && a < 0x808000) || (a >= 0x880000 && a < 0x884000) || (a >= 0x12000000 && a < 0x12820000);
 }
 
 uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
 {
     (void)c;
     if (a >= 0x884000 && a < 0x888000) return copro_fifo_read();
+    if (a >= 0x800000 && a < 0x804000) {
+        uint32_t ad = a - 0x800000;
+        return ad == 0x2008 ? m2.geo_write_start : ad == 0x3008 ? m2.geo_read_start : 0;
+    }
+    if (a >= 0x12000000 && a < 0x12800000) {   /* texture RAM, read as plain RAM like MAME's share */
+        uint32_t *t = (a & 0x400000) ? m2.texram1 : m2.texram0;
+        return t[((a & 0x1fffff) >> 2) & 0x7ffff];
+    }
+    if (a >= 0x12800000 && a < 0x12820000) return m2.lumaram[((a - 0x12800000) >> 2) & 0x7fff];
     switch (a) {
     case 0x980000: return m2.coproctl;
     case 0x980004: if (fout_r == fout_w) tgp_catch_up(); return fout_r == fout_w ? 1 : 0;
@@ -328,6 +393,16 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
         else tgp_push(v);
         return;
     }
+    if (a >= 0x800000 && a < 0x804000) { geo_reg_write(a - 0x800000, v); return; }
+    if (a >= 0x804000 && a < 0x808000) { if (m2.geoctl & 0x80000000u) m2.geocnt++; else push_geo(v); return; }
+    if (a >= 0x12000000 && a < 0x12800000) {   /* tex0_w / tex1_w: each word write fills one 16-bit half */
+        uint32_t *t = (a & 0x400000) ? m2.texram1 : m2.texram0;
+        uint32_t off = (a & 0x1fffff) >> 2, i = (off >> 1) & 0x7ffff;
+        if (off & 1) t[i] = (t[i] & 0x0000ffffu) | ((v & 0xffff) << 16);
+        else t[i] = (t[i] & 0xffff0000u) | (v & 0xffff);
+        return;
+    }
+    if (a >= 0x12800000 && a < 0x12820000) { m2.lumaram[((a - 0x12800000) >> 2) & 0x7fff] = (uint8_t)v; return; }
     if (a >= 0x880000 && a < 0x884000) {   /* copro function port */
         tgp_push((v & 0x800fffffu) | ((((a - 0x880000) >> 4) & 0xff) << 23));
         return;
@@ -335,6 +410,7 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
     switch (a) {
     case 0x980000: copro_ctl1_write(v); return;
     case 0x98000c: m2.videocontrol = v; return;
+    case 0x980008: if ((v ^ m2.geoctl) == 0x80000000u && (v & 0x80000000u)) m2.geocnt = 0; m2.geoctl = v; return;
     case 0xe80000: m2.intreq &= v; irq_update(); return;
     case 0xe80004: m2.intena = v; return;
     case 0xf00000: case 0xf00004: case 0xf00008: case 0xf0000c: timer_write((a >> 2) & 3, v); return;
@@ -365,6 +441,9 @@ void m2_init(const char *romdir, const char *eeprom_path)
     m2.workram = calloc(1, 0x100000);
     m2.bufferram = calloc(1, 0x20000);
     for (int i = 0; i < 0x20000 / 4; i++) ((uint32_t *)m2.bufferram)[i] = 0x07800f0f;
+    m2.texram0 = calloc(0x80000, 4);
+    m2.texram1 = calloc(0x80000, 4);
+    m2.lumaram = calloc(1, 0x8000);
     m2.backup = calloc(1, 0x10000);
     memset(m2.backup, 0xff, 0x10000);
     I960 *c = &m2.cpu;

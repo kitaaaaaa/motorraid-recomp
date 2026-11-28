@@ -398,8 +398,10 @@ static inline uint32_t cfx(TGP *s) {
     default: return f2i(f);
     }
 }
-static inline uint32_t drd(TGP *s, uint16_t ea) { return (ea < 0x400 && !(ea & 0x100)) ? s->ram[ea] : 0; }
-static inline void dwr(TGP *s, uint16_t ea, uint32_t v) { if (ea < 0x400 && !(ea & 0x100)) s->ram[ea] = v; }
+/* data RAM: 0x000-0x0ff and 0x200-0x3ff (MAME copro_tgp_data_map) */
+static inline int dmapped(uint16_t ea) { return ea < 0x100 || (ea >= 0x200 && ea < 0x400); }
+static inline uint32_t drd(TGP *s, uint16_t ea) { return dmapped(ea) ? s->ram[ea] : 0; }
+static inline void dwr(TGP *s, uint16_t ea, uint32_t v) { if (dmapped(ea)) s->ram[ea] = v; }
 static inline uint32_t pread(TGP *s, uint16_t ea) { return ea < TGP_PROG_WORDS ? s->prog[ea] : 0; }
 
 void tgp_reset(TGP *s)

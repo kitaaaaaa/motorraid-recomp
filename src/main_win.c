@@ -29,7 +29,15 @@ static void save_shot(int w, int h)
         memcpy(hd + 2, &size, 4); hd[10] = 54; hd[14] = 40;
         memcpy(hd + 18, &w, 4); memcpy(hd + 22, &h, 4); hd[26] = 1; hd[28] = 24;
         fwrite(hd, 1, 54, f); fwrite(px, 1, (size_t)stride * h, f); fclose(f);
-        printf("saved %s at frame %llu\n", shot_path, (unsigned long long)m2.frame);
+        printf("saved %s at frame %llu (%d polygons, %d windows)\n", shot_path, (unsigned long long)m2.frame,
+               m2.geo_frame.count, m2.geo_frame.windows);
+        for (int i = 0; i < m2.geo_frame.count && i < 3; i++) {
+            const M2Poly *p = &m2.geo_frame.polys[i];
+            printf("  poly %d: n %d z0 %g x0 %g y0 %g uv %g,%g th %04x %04x %04x %04x vp %d %d %d %d c %d %d win %d\n", i, p->n,
+                   p->z[0], p->x[0], p->y[0], p->u[0], p->v[0], p->th[0], p->th[1], p->th[2], p->th[3],
+                   p->viewport[0], p->viewport[1], p->viewport[2], p->viewport[3], p->center[0], p->center[1], p->window);
+        }
+        fflush(stdout);
     }
     free(px);
     ExitProcess(0);
@@ -47,7 +55,10 @@ static void on_frame(void)
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
     RECT r;
     GetClientRect(hwnd, &r);
-    M2Video in = { m2.tile_ram, m2.char_ram, (const uint16_t *)m2.pal_page, (const uint16_t *)m2.xlat_page };
+    /* 3D screen offsets: MAME horizontal_sync_w / vertical_sync_w, from the tile chip's sync registers */
+    int16_t hs = m2.stub[0x104] ? *(int16_t *)m2.stub[0x104] : 0, vs = m2.stub[0x106] ? *(int16_t *)m2.stub[0x106] : 0;
+    M2Video in = { m2.tile_ram, m2.char_ram, (const uint16_t *)m2.pal_page, (const uint16_t *)m2.xlat_page,
+                   &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs };
     m2video_frame(&in, r.right - r.left, r.bottom - r.top);
     if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top);
     SwapBuffers(dc);
@@ -62,6 +73,7 @@ static void on_frame(void)
         QueryPerformanceCounter(&now);
     }
     if ((m2.frame % 300) == 0) {
+        fprintf(stderr, "frame %llu, %d polygons\n", (unsigned long long)m2.frame, m2.geo_frame.count);
         char t[128];
         snprintf(t, sizeof t, "Motor Raid - frame %llu", (unsigned long long)m2.frame);
         SetWindowTextA(hwnd, t);

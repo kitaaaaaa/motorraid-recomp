@@ -1,12 +1,17 @@
 #ifndef M2VIDEO_H
 #define M2VIDEO_H
 #include <stdint.h>
+#include "m2geo.h"
 
 typedef struct M2Video {
     const uint8_t *tile_ram;    /* 0x10000 bytes */
     const uint8_t *char_ram;    /* 0x80000 bytes */
-    const uint16_t *palette;    /* 0x2000 entries, xBBBBBGGGGGRRRRR */
+    const uint16_t *palette;    /* 0x2000 entries, xBBBBBGGGGGRRRRR (0x1000+ = polygon colours) */
     const uint16_t *colorxlat;  /* 0x6000 entries: R rows 0-31, G 32-63, B 64-95, 256 wide */
+    const M2Frame *frame;       /* polygons from the geometrizer */
+    const uint32_t *texram0, *texram1;   /* 0x80000 words each */
+    const uint8_t *lumaram;     /* 0x8000 bytes */
+    int crtc_x, crtc_y;         /* MAME m_crtc_xoffset / m_crtc_yoffset */
 } M2Video;
 
 int  m2video_init(int gamma);   /* needs a current GL 4.3 context */

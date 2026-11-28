@@ -134,9 +134,24 @@ def crawl_function(img, entry):
     return {'insns': sorted(seen), 'calls': calls, 'ptrs': ptrs, 'resumes': resumes, 'tables': tables, 'bad': bad}
 
 
+def data_pointers(img):
+    """Words anywhere in program ROM that point at a likely function start: a 16-byte-aligned code
+    address whose previous word is ret or zero padding (how the compiler lays out functions here)."""
+    out = set()
+    rom_end = 0x100000
+    for a in range(0, rom_end - 3, 4):
+        v = img.word(a)
+        if v & 15 or not is_code_addr(v) or v < 0x800:
+            continue
+        prev = img.word(v - 4)
+        if prev in (0x0a000000, 0):
+            out.add(v)
+    return out
+
+
 def discover(img, extra=()):
     funcs = {}
-    todo = list(BOOT_ENTRIES) + list(extra)
+    todo = list(BOOT_ENTRIES) + list(extra) + sorted(data_pointers(img))
     while todo:
         e = todo.pop()
         if e in funcs or not is_code_addr(e):

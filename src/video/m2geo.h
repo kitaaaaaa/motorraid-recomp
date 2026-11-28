@@ -1,0 +1,35 @@
+/* Model 2 geometrizer + 3D rasterizer front end (polygon list builder). */
+#ifndef M2GEO_H
+#define M2GEO_H
+#include <stdint.h>
+
+typedef struct M2Poly {
+    float x[8], y[8], z[8], u[8], v[8];   /* camera space after clipping; u/v in Model 2 texels * 8 (as MAME pu/pv) */
+    int n;
+    uint16_t th[4];                        /* texture header */
+    uint8_t luma;
+    int32_t texlod;
+    int16_t viewport[4], center[2];
+    uint16_t zsort;                        /* 4.12 z-sort value */
+    uint16_t window;
+} M2Poly;
+
+typedef struct M2Frame {
+    M2Poly *polys;
+    int count, cap;
+    int windows;                           /* highest window index used (MAME cur_window) */
+    uint32_t ops, unknown_ops, last_unknown;
+} M2Frame;
+
+typedef struct M2GeoSources {
+    const uint32_t *bufferram;             /* 0x8000 words */
+    uint32_t read_start;                   /* byte offset of the list in buffer RAM */
+    const uint32_t *polygon_rom;  uint32_t polygon_rom_mask;   /* in words */
+    const uint16_t *texture_rom;  uint32_t texture_rom_mask;   /* in u16 */
+    uint32_t master_z_clip;                /* 0x181c000; 0xff = off */
+} M2GeoSources;
+
+/* Runs MAME's geo_parse over the list: render_frame_start, then every command until END. */
+void m2geo_parse(const M2GeoSources *src, M2Frame *out);
+
+#endif

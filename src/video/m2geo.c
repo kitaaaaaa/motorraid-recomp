@@ -1,0 +1,459 @@
+/* Model 2 geometrizer and 3D rasterizer front end, structured as MAME's model2_v.cpp:
+ * geo_* commands push words into the raster state machine (model2_3d_push), which builds,
+ * culls and clips polygons (model2_3d_process_polygon). Coordinates cross between the two
+ * stages as (float bits >> 8), exactly as MAME passes them. Geometry/raster state persists
+ * across frames; only the per-frame values are reset at the start of each parse. */
+#include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include "m2geo.h"
+
+typedef struct { float x, y, z; } V3;
+typedef struct { float x, y, z, u, v; } PV;
+typedef struct { V3 n; float d; } Plane;
+
+static inline float u2f(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
+static inline uint32_t f2u(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
+
+/* ---------------- state ---------------- */
+static struct {
+    float matrix[12];
+    V3 light, focus;
+    float lod;
+    uint32_t mode;
+    struct { float diffuse, ambient, spec_scale; uint32_t spec_control; } tp[32];
+    float coef[32];
+    uint32_t pram0[0x8000], pram1[0x8000];   /* slow / fast polygon RAM */
+} G = { .focus = { 1, 1, 1 } };
+
+static struct {
+    uint32_t cb[32];
+    int idx, cmd, reverse, center_sel;
+    int viewport[4], center[4][2];
+    Plane clip[4][4];
+    int32_t z_adjust;
+    float polygon_z;
+    int cur_window;
+    uint16_t texture_ram[0x10000], log_ram[0x8000];
+    uint32_t master_z_clip;
+} R;
+
+static const M2GeoSources *S;
+static M2Frame *F;
+
+/* ---------------- helpers ---------------- */
+static void xform_point(V3 *p, const float *m)
+{
+    V3 q = { p->x * m[0] + p->y * m[3] + p->z * m[6] + m[9],
+             p->x * m[1] + p->y * m[4] + p->z * m[7] + m[10],
+             p->x * m[2] + p->y * m[5] + p->z * m[8] + m[11] };
+    *p = q;
+}
+static void xform_vec(V3 *p, const float *m)
+{
+    V3 q = { p->x * m[0] + p->y * m[3] + p->z * m[6], p->x * m[1] + p->y * m[4] + p->z * m[7], p->x * m[2] + p->y * m[5] + p->z * m[8] };
+    *p = q;
+}
+static float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 cross3(V3 v0, V3 v1, V3 v2)
+{
+    V3 p1 = { v1.x - v0.x, v1.y - v0.y, v1.z - v0.z }, p2 = { v2.x - v0.x, v2.y - v0.y, v2.z - v0.z };
+    V3 r = { p1.y * p2.z - p1.z * p2.y, p1.z * p2.x - p1.x * p2.z, p1.x * p2.y - p1.y * p2.x };
+    return r;
+}
+static void normalize3(V3 *v)
+{
+    float n = sqrtf(v->x * v->x + v->y * v->y + v->z * v->z);
+    if (n != 0) { float o = 1.0f / n; v->x *= o; v->y *= o; v->z *= o; }
+}
+static int sext12(uint32_t v) { v &= 0xfff; return (v & 0x800) ? -(int)(0x800 - (v & 0x7ff)) : (int)v; }
+static int sext5(uint32_t v) { v &= 0x1f; return (v & 0x10) ? (int)v - 0x20 : (int)v; }
+
+/* 1.8.23 float to 4.12 float, as MAME float_to_zval */
+static uint16_t float_to_zval(float f, int32_t z_adjust)
+{
+    int32_t fpint = (int32_t)f2u(f);
+    int32_t exponent = ((fpint >> 23) & 0xff) - ((z_adjust >> 23) & 0xff);
+    uint32_t mantissa = (uint32_t)fpint & 0x7fffff;
+    mantissa += 0x400;
+    if (mantissa > 0x7fffff) { exponent++; mantissa = (mantissa & 0x7fffff) >> 1; }
+    mantissa >>= 11;
+    if (fpint < 0) return 0;
+    if (exponent < -12) return 0;
+    if (exponent < 0) return (uint16_t)((mantissa | 0x1000) >> -exponent);
+    if (exponent < 15) return (uint16_t)(((exponent + 1) << 12) | mantissa);
+    return 0xffff;
+}
+
+static int clip_polygon(const PV *v, int n, PV *out, Plane pl)
+{
+    int count = 0;
+    float curdot = v[0].x * pl.n.x + v[0].y * pl.n.y + v[0].z * pl.n.z;
+    int curin = curdot >= pl.d;
+    for (int i = 0; i < n; i++) {
+        const PV *cur = &v[i], *nxt = &v[(i + 1) % n];
+        if (curin) out[count++] = *cur;
+        float nextdot = nxt->x * pl.n.x + nxt->y * pl.n.y + nxt->z * pl.n.z;
+        int nextin = nextdot >= pl.d;
+        if (curin != nextin && !isnan(curdot) && !isnan(nextdot)) {
+            float s = (pl.d - curdot) / (nextdot - curdot);
+            PV o = { cur->x + (nxt->x - cur->x) * s, cur->y + (nxt->y - cur->y) * s, cur->z + (nxt->z - cur->z) * s,
+                     cur->u + (nxt->u - cur->u) * s, cur->v + (nxt->v - cur->v) * s };
+            out[count++] = o;
+        }
+        curdot = nextdot;
+        curin = nextin;
+    }
+    return count;
+}
+
+static uint16_t tex16(uint32_t addr)
+{
+    return (addr & 0x800000) ? R.texture_ram[addr & 0xffff] : S->texture_rom[addr & S->texture_rom_mask];
+}
+
+/* ---------------- raster: polygon processing ---------------- */
+static void process_polygon(int nv, uint32_t attr)
+{
+    PV v[4];
+    uint32_t *cb = R.cb;
+    v[1].x = u2f(cb[2] << 8); v[1].y = u2f(cb[3] << 8); v[1].z = u2f(cb[4] << 8);
+    v[0].x = u2f(cb[5] << 8); v[0].y = u2f(cb[6] << 8); v[0].z = u2f(cb[7] << 8);
+    v[2].x = u2f(cb[11] << 8); v[2].y = u2f(cb[12] << 8); v[2].z = u2f(cb[13] << 8);
+    if (nv == 4) { v[3].x = u2f(cb[14] << 8); v[3].y = u2f(cb[15] << 8); v[3].z = u2f(cb[16] << 8); }
+    else { cb[14] = cb[11]; cb[15] = cb[12]; cb[16] = cb[13]; }
+
+    float min_z = v[0].z, max_z = v[0].z;
+    for (int i = 1; i < nv; i++) { if (v[i].z < min_z) min_z = v[i].z; if (v[i].z > max_z) max_z = v[i].z; }
+
+    for (int i = 0; i < nv; i++) {
+        v[i].v = tex16(cb[0] + 2u * (uint32_t)i);
+        v[i].u = tex16(cb[0] + 2u * (uint32_t)i + 1);
+    }
+    cb[0] += (uint32_t)nv * 2;
+    uint16_t th[4];
+    for (int i = 0; i < 4; i++) th[i] = tex16(cb[1] + (uint32_t)i);
+    cb[1] += (uint32_t)(sext5(attr >> 12) * 4);
+    uint8_t luma = (cb[9] >> 15) & 0xff;
+    int32_t texlod = (int32_t)((cb[10] >> 8) & 0x7f80) - 0x3f80;
+    texlod += R.log_ram[cb[10] & 0x7fff];
+
+    int cull = 0;
+    if (((attr >> 17) & 1) == 0 && (cb[9] & 0x00800000)) cull = 1;
+    if (((attr >> 8) & 3) == 0) cull = 1;
+    if (R.master_z_clip != 0xff && (int32_t)(1.0 / min_z) > (int32_t)R.master_z_clip) cull = 1;
+    if (max_z < 0) cull = 1;
+
+    float zvalue;
+    switch ((attr >> 10) & 3) {
+    case 0: zvalue = R.polygon_z; break;
+    case 1: zvalue = min_z; break;
+    case 2: zvalue = max_z; break;
+    default: zvalue = 1e10f; break;
+    }
+    R.polygon_z = zvalue;
+
+    if (!cull) {
+        PV a[8], b[8];
+        int n = nv;
+        memcpy(a, v, sizeof(PV) * (size_t)nv);
+        for (int pl = 0; pl < 4; pl++) {
+            n = clip_polygon(a, n, b, R.clip[R.center_sel][pl]);
+            memcpy(a, b, sizeof(PV) * (size_t)n);
+        }
+        if (n > 2) {
+            if (F->count == F->cap) {
+                F->cap = F->cap ? F->cap * 2 : 4096;
+                F->polys = realloc(F->polys, sizeof(M2Poly) * (size_t)F->cap);
+            }
+            M2Poly *p = &F->polys[F->count++];
+            p->n = n;
+            for (int i = 0; i < n; i++) { p->x[i] = a[i].x; p->y[i] = a[i].y; p->z[i] = a[i].z; p->u[i] = a[i].u; p->v[i] = a[i].v; }
+            memcpy(p->th, th, sizeof th);
+            p->luma = luma;
+            p->texlod = texlod;
+            for (int i = 0; i < 4; i++) p->viewport[i] = (int16_t)R.viewport[i];
+            p->center[0] = (int16_t)R.center[R.center_sel][0];
+            p->center[1] = (int16_t)R.center[R.center_sel][1];
+            p->zsort = float_to_zval(zvalue, R.z_adjust);
+            p->window = (uint16_t)R.cur_window;
+        }
+    }
+    switch ((attr >> 8) & 3) {
+    case 0: case 2: for (int i = 0; i < 6; i++) cb[2 + i] = cb[11 + i]; break;
+    case 1: for (int i = 0; i < 3; i++) cb[5 + i] = cb[11 + i]; break;
+    case 3: for (int i = 0; i < 3; i++) cb[2 + i] = cb[14 + i]; break;
+    }
+}
+
+/* ---------------- raster: input port (model2_3d_push) ---------------- */
+static void push(uint32_t in)
+{
+    if (R.cmd == 0) {
+        R.cmd = (int)(in & 0x0f);
+        R.idx = 0;
+        if (R.cmd == 1) { R.reverse = (in >> 4) & 1; R.center_sel = (in >> 6) & 3; }
+        return;
+    }
+    R.cb[R.idx++] = in;
+    switch (R.cmd) {
+    case 0x00:
+        break;
+    case 0x01: {
+        if (R.idx < 9) return;
+        uint32_t attr = R.cb[8];
+        if ((attr & 3) == 0) { R.cmd = 0; return; }
+        if (attr & 1) { if (R.idx < 17) return; process_polygon(4, attr); }
+        else { if (R.idx < 14) return; process_polygon(3, attr); }
+        R.idx = 8;
+        break;
+    }
+    case 0x03: {
+        if (R.idx < 6) return;
+        R.viewport[0] = sext12(R.cb[0] >> 12); R.viewport[1] = sext12(R.cb[0]);
+        R.viewport[2] = sext12(R.cb[1] >> 12); R.viewport[3] = sext12(R.cb[1]);
+        for (int i = 0; i < 4; i++) {
+            R.center[i][0] = sext12(R.cb[2 + i] >> 12);
+            R.center[i][1] = sext12(R.cb[2 + i]);
+            float l = (float)(R.center[i][0] - R.viewport[0]), r = (float)(R.viewport[2] - R.center[i][0]);
+            float t = (float)(R.viewport[3] - R.center[i][1]), b = (float)(R.center[i][1] - R.viewport[1]);
+            R.clip[i][0].n = (V3){ 1.0f / hypotf(1.0f, l), 0.0f, l / hypotf(1.0f, l) };
+            R.clip[i][1].n = (V3){ -1.0f / hypotf(-1.0f, r), 0.0f, r / hypotf(-1.0f, r) };
+            R.clip[i][2].n = (V3){ 0.0f, -1.0f / hypotf(-1.0f, t), t / hypotf(-1.0f, t) };
+            R.clip[i][3].n = (V3){ 0.0f, 1.0f / hypotf(1.0f, b), b / hypotf(1.0f, b) };
+        }
+        R.cmd = 0;
+        break;
+    }
+    case 0x04:
+        if (R.idx < 2) return;
+        if (R.cb[1] > 0 && R.idx >= 3) {
+            uint32_t address = R.cb[0];
+            if (address & 0x800000) R.texture_ram[address & 0xffff] = (uint16_t)R.cb[2];
+            else R.log_ram[address & 0x7fff] = (uint16_t)R.cb[2];
+            R.cb[0]++;
+            R.cb[1]--;
+            R.idx--;
+        }
+        if (R.cb[1] == 0) R.cmd = 0;
+        break;
+    case 0x08:
+        R.z_adjust = (int32_t)(R.cb[0] << 8);
+        R.cmd = 0;
+        break;
+    default:
+        /* MAME stops with a fatal error here; we drop the command and count it */
+        F->unknown_ops++;
+        R.cmd = 0;
+        break;
+    }
+}
+
+/* ---------------- geometry: object parsers (geo_parse_np/nn _ns/_s) ---------------- */
+static void push_point(V3 p) { push(f2u(p.x) >> 8); push(f2u(p.y) >> 8); push(f2u(p.z) >> 8); }
+
+static V3 read_point(const uint32_t **in)
+{
+    V3 p = { u2f((*in)[0]), u2f((*in)[1]), u2f((*in)[2]) };
+    *in += 3;
+    return p;
+}
+
+static void focus(V3 *p) { p->x *= G.focus.x; p->y *= G.focus.y; }
+
+static float luminance(uint32_t attr, V3 normal, float dotl, float dotp, int specular)
+{
+    float lum = (dotl * dotp) < 0 ? 0.0f : fabsf(dotl);
+    if (specular) {
+        float spec = ((2 * dotl) * normal.z) - G.light.z;
+        uint32_t sc = G.tp[(attr >> 18) & 0x1f].spec_control;
+        if (spec < 0) spec = 0;
+        if (sc == 0) spec = 0;
+        if ((sc >> 1) != 0) spec *= spec;
+        if ((sc >> 2) != 0) spec *= spec;
+        if (((sc + 1) >> 3) != 0) spec *= spec;
+        spec *= G.tp[(attr >> 18) & 0x1f].spec_scale;
+        lum = (lum * G.tp[(attr >> 18) & 0x1f].diffuse) + G.tp[(attr >> 18) & 0x1f].ambient + spec;
+    } else {
+        lum = (lum * G.tp[(attr >> 18) & 0x1f].diffuse) + G.tp[(attr >> 18) & 0x1f].ambient;
+    }
+    if (lum < 0) lum = 0;
+    if (lum > 255) lum = 255;
+    return lum;
+}
+
+static void parse_object(const uint32_t *in, uint32_t count, int normals, int specular, const uint32_t *end)
+{
+    V3 p0, p1, p2, p3, point, normal;
+    point = read_point(&in); xform_point(&point, G.matrix); p0 = point; focus(&point); push_point(point);
+    point = read_point(&in); xform_point(&point, G.matrix); p1 = point; focus(&point); push_point(point);
+    for (uint32_t i = 0; i < count && in + 16 <= end; i++) {
+        uint32_t attr = *in++;
+        push(attr & 0x0003ffff);
+        if (normals) { normal = read_point(&in); xform_vec(&normal, G.matrix); }
+        if ((attr & 3) == 0) break;
+        if (!normals) in += 3;   /* skip normal */
+        point = read_point(&in);
+        xform_point(&point, G.matrix);
+        p2 = point;
+        if (!normals) { normal = cross3(p0, p1, p2); normalize3(&normal); }
+        float dotl = dot3(normal, G.light), dotp = dot3(normal, point);
+        focus(&point);
+        int32_t luma = (int32_t)luminance(attr, normal, dotl, dotp, specular) + (dotp >= 0 ? 0 : 0x100);
+        float distance = G.coef[attr >> 27] * fabsf(dotp) * G.lod;
+        push((uint32_t)luma << 15);
+        push(f2u(distance) >> 8);
+        push_point(point);
+        if (attr & 1) {
+            point = read_point(&in); xform_point(&point, G.matrix); p3 = point; focus(&point); push_point(point);
+        } else {
+            in += 3;
+            p3 = p2;
+        }
+        if (!normals) {
+            switch ((attr >> 8) & 3) {
+            case 0: case 2: p0 = p2; p1 = p3; break;
+            case 1: p1 = p2; break;
+            case 3: p0 = p3; break;
+            }
+        }
+    }
+    push(0);
+}
+
+/* ---------------- geometry: commands ---------------- */
+static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32_t *end, int *done)
+{
+    switch ((op >> 23) & 0x1f) {
+    case 0x00: push(op >> 23); break;   /* nop */
+    case 0x01: case 0x11: {             /* object data */
+        uint32_t tpa = in[0], tha = in[1], oba = in[2], obc = in[3];
+        in += 4;
+        push(op >> 23); push(tpa); push(tha);
+        const uint32_t *obp, *obend;
+        if (oba & 0x01000000) { obp = &G.pram1[oba & 0x7fff]; obend = G.pram1 + 0x8000; }
+        else if (oba & 0x00800000) { obp = &S->polygon_rom[oba & S->polygon_rom_mask]; obend = S->polygon_rom + S->polygon_rom_mask + 1; }
+        else { obp = &G.pram0[oba & 0x7fff]; obend = G.pram0 + 0x8000; }
+        if (obc == 0) obc = 0xfffff;
+        parse_object(obp, obc, (G.mode & 2) == 0, (G.mode & 1) != 0, obend);
+        break;
+    }
+    case 0x02: case 0x12: {             /* direct data */
+        push((op >> 23) - 1);
+        push(*in++); push(*in++);
+        for (int i = 0; i < 6; i++) push((*in++) >> 8);
+        uint32_t attr;
+        while (in < end && ((attr = *in++) & 3) != 0) {
+            push(attr & 0x00ffffff);
+            push((*in++) >> 8);
+            push((*in++) >> 8);
+            for (int i = 0; i < 3; i++) push((*in++) >> 8);
+            if (attr & 1) for (int i = 0; i < 3; i++) push((*in++) >> 8);
+        }
+        push(0);
+        break;
+    }
+    case 0x03: case 0x13:               /* window data */
+        push(op >> 23);
+        R.cur_window++;
+        for (int i = 0; i < 6; i++) { uint32_t y = *in++; push(((y & 0x0fff0000) >> 4) | (y & 0xfff)); }
+        break;
+    case 0x04: {                        /* texture data write */
+        push(op >> 23);
+        push(*in++);
+        uint32_t count = *in++;
+        push(count);
+        for (uint32_t i = 0; i < count && in < end; i++) push(*in++);
+        break;
+    }
+    case 0x05: case 0x15: {             /* polygon data (to polygon RAM) */
+        uint32_t address = *in++, count = *in++;
+        uint32_t *p = (address & 0x01000000) ? G.pram1 : G.pram0;
+        for (uint32_t i = 0; i < count && in < end; i++) p[(address + i) & 0x7fff] = *in++;
+        break;
+    }
+    case 0x06: {                        /* texture parameters */
+        uint32_t index = (*in++) >> 2, count = *in++;
+        for (uint32_t i = 0; i < count && in + 1 < end; i++) {
+            uint32_t prm = *in++;
+            index &= 0x1f;
+            G.tp[index].diffuse = (float)(prm & 0xff);
+            G.tp[index].ambient = (float)((prm >> 8) & 0xff);
+            G.tp[index].spec_control = (prm >> 24) & 0xff;
+            G.tp[index].spec_scale = (float)((prm >> 16) & 0xff);
+            G.coef[index] = u2f(*in++);
+            index = (index + 1) & 0x1f;
+        }
+        break;
+    }
+    case 0x07: case 0x17: G.mode = *in++; break;
+    case 0x08: case 0x18: push(op >> 23); push((*in++) >> 8); break;
+    case 0x09: case 0x19: G.focus.x = u2f(in[0]); G.focus.y = u2f(in[1]); in += 2; break;
+    case 0x0a: case 0x1a: G.light = (V3){ u2f(in[0]), u2f(in[1]), u2f(in[2]) }; in += 3; break;
+    case 0x0b: case 0x1b: for (int i = 0; i < 12; i++) G.matrix[i] = u2f(in[i]); in += 12; break;
+    case 0x0c: case 0x1c: for (int i = 0; i < 3; i++) G.matrix[9 + i] = u2f(in[i]); in += 3; break;
+    case 0x0d: in += 2; break;          /* data memory push: unsupported in MAME too */
+    case 0x0e: {                        /* test: FIFO pattern, then ROM checksums (results only logged) */
+        in += 32;
+        uint32_t blocks = *in++;
+        in += 3 * blocks;
+        break;
+    }
+    case 0x0f: case 0x1f: push(0xff000000); *done = 1; return in;   /* end */
+    case 0x10: in++; break;             /* dummy */
+    case 0x14: {                        /* log data write */
+        push(op >> 23);
+        push(*in++);
+        uint32_t count = *in++;
+        push(count << 2);
+        for (uint32_t i = 0; i < count && in < end; i++) {
+            uint32_t d = *in++;
+            push(d & 0xff); push((d >> 8) & 0xff); push((d >> 16) & 0xff); push((d >> 24) & 0xff);
+        }
+        break;
+    }
+    case 0x16: G.lod = u2f(*in++); break;
+    case 0x1d: {                        /* code upload: skipped, as MAME */
+        in++;
+        uint32_t count = *in++;
+        in += 3 * count;
+        break;
+    }
+    case 0x1e: in++; break;             /* code jump */
+    }
+    return in;
+}
+
+int m2geo_dump_frame = -1;   /* set by the host: dump this frame's commands */
+static int dump_left;
+
+void m2geo_parse(const M2GeoSources *src, M2Frame *out)
+{
+    static int parsed;
+    if (parsed++ == m2geo_dump_frame) dump_left = 40;
+    S = src;
+    F = out;
+    F->count = 0;
+    F->ops = F->unknown_ops = 0;
+    R.polygon_z = 1e10f;
+    R.cur_window = 0;
+    R.master_z_clip = src->master_z_clip;
+    const uint32_t *base = src->bufferram, *end = base + 0x8000;
+    const uint32_t *in = base + ((src->read_start & 0x1ffff) / 4);
+    int done = 0;
+    for (uint32_t n = 0; !done && in < end && n < 0x8000; n++) {
+        uint32_t op = *in++;
+        if (op & 0x80000000u) { in = base + ((op & 0x1ffff) / 4); continue; }
+        F->ops++;
+        if (dump_left > 0) {   /* M2GEO_DUMP=n: print the first n commands of the next parsed frame */
+            dump_left--;
+            fprintf(stderr, "geo %05x op %02x:", (unsigned)((in - 1 - base) * 4), (op >> 23) & 0x1f);
+            for (int k = 0; k < 12 && in + k < end; k++) fprintf(stderr, " %08x", in[k]);
+            fprintf(stderr, "\n");
+        }
+        in = geo_command(op, in, end, &done);
+        if (in > end) break;
+    }
+    F->windows = R.cur_window;
+}
