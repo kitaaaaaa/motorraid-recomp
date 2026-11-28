@@ -12,7 +12,9 @@
  * Asset capture (tools/m2export.py, m2sky.py; docs/model-format.md):
  *   M2_SCRIPT="first-last:input,..."  hold inputs over frame ranges (coin, start, throttle, left, ...)
  *   M2_POKE="addr=value@first-last"   hold a main-board word over frame ranges (stage number: 517ae0)
- *   M2_STATEDUMP=1  with --shot: write texram0/1, luma, pal, xlat, tile, char .bin to the current folder
+ *   M2_STATEDUMP=1  with --shot: write texram0/1, luma, pal, xlat, tile, char, geotex .bin to the current folder
+ *   M2_GEOTRACE=<list>  log that display list's commands with the routines that wrote them (stderr; tools/m2chars.py)
+ *   M2_TGPCOS=<frame>  write tgpcos.bin: the TGP's env-map rotation for every 16-bit angle (chrome exports)
  *   M2_SKYLOG=1     log camera angles, tile scroll registers and the course camera each frame (stderr) */
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +70,10 @@ static void save_shot(int w, int h)
                 { "luma.bin", 0x8000 }, { "pal.bin", 0x4000 }, { "xlat.bin", 0xc000 }, { "tile.bin", 0x10000 }, { "char.bin", 0x80000 } };
             const void *src[7] = { m2.texram0, m2.texram1, m2.lumaram, m2.pal_page, m2.xlat_page, m2.tile_ram, m2.char_ram };
             for (int i = 0; i < 7; i++) { FILE *o = fopen(F[i].n, "wb"); fwrite(src[i], 1, F[i].sz, o); fclose(o); }
+            {   /* the geometrizer's texture RAM: texture points / headers at addresses with bit 23 set */
+                extern const uint16_t *m2geo_texture_ram(void);
+                FILE *o = fopen("geotex.bin", "wb"); fwrite(m2geo_texture_ram(), 2, 0x10000, o); fclose(o);
+            }
             printf("stage %u\n", rd32(&m2.cpu, 0x517ae0));
         }
         fflush(stdout);
@@ -266,6 +272,7 @@ int main(int argc, char **argv)
     QueryPerformanceCounter(&next_tick);
     frame_ticks = (double)freq.QuadPart * 656.0 * 424.0 / 16000000.0;
     CreateDirectoryA("nvram", NULL);
+    { extern int m2geo_trace_frame; const char *d = getenv("M2_GEOTRACE"); if (d) m2geo_trace_frame = atoi(d); }   /* capture */
     m2_init(roms, "nvram/motoraid_eeprom.bin");
     if (record_frames) _setmode(_fileno(stdout), _O_BINARY);
     if (!snd_start(roms, !record_frames)) fprintf(stderr, "sound board failed to start; running without sound\n");

@@ -279,6 +279,33 @@ void m2_scheduler(I960 *c)
     }
     if (now >= (int64_t)m2.next_vblank) {
         m2.frame++;
+        {   /* M2_TGPCOS=<frame>: at that frame run TGP function 0x21 (env-map rotation) for every 16-bit angle,
+             * write tgpcos.bin (per angle x', y', z' for (16384,0,0), (0,0,16384), one bike normal), restore the TGP.
+             * tools/m2chars.py --tgpcos and tools/m2selblend.py use it (docs/model-format.md section 10). */
+            static int fr = -2; if (fr == -2) { const char *e = getenv("M2_TGPCOS"); fr = e ? atoi(e) : -1; }
+            if (fr >= 0 && (int)m2.frame == fr) {
+                static uint32_t sfin[0x10000], sfout[0x10000]; static TGP st;
+                tgp_catch_up();
+                memcpy(sfin, fin, sizeof fin); memcpy(sfout, fout, sizeof fout); st = m2.tgp;
+                uint32_t r0 = fin_r, w0 = fin_w, r1 = fout_r, w1 = fout_w;
+                const float vec[3][3] = { { 16384.0f, 0, 0 }, { 0, 0, 16384.0f }, { -14983.8232f, 4845.8955f, 4520.6733f } };
+                FILE *o = fopen("tgpcos.bin", "wb");
+                for (uint32_t a = 0; a < 0x10000; a++) {
+                    tgp_push((0x2121u & 0x800fffffu) | (0x21u << 23));
+                    tgp_push(0x0a801515); tgp_push(a); tgp_push(0x0a001414); tgp_push(0); tgp_push(0x0b001616); tgp_push(0);
+                    for (int k = 0; k < 3; k++) {
+                        uint32_t w[3]; memcpy(w, vec[k], 12);
+                        tgp_push(0x0d001a1a); tgp_push(w[0]); tgp_push(w[1]); tgp_push(w[2]);
+                        uint32_t r[3] = { copro_fifo_read(), copro_fifo_read(), copro_fifo_read() };
+                        fwrite(r, 4, 3, o);
+                    }
+                }
+                fclose(o);
+                memcpy(fin, sfin, sizeof fin); memcpy(fout, sfout, sizeof fout); m2.tgp = st;
+                fin_r = r0; fin_w = w0; fout_r = r1; fout_w = w1;
+                fprintf(stderr, "tgpcos: wrote tgpcos.bin\n");
+            }
+        }
         m2.next_vblank += FRAME_CYCLES;
         /* 60 Hz mode or even frame: the geometrizer starts a new frame (MAME screen_vblank -> geo_parse) */
         if ((m2.videocontrol & 1) == 0 || (m2.frame & 1) == 0) {

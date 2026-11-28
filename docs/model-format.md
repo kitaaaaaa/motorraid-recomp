@@ -141,12 +141,78 @@ Code at 0x200000+ is the game's RAM copy of prog 0xB0000 .. 0xD0000.
 - Check: for a rider part, the matrix the game sends = root matrix (sent through 0x207950) x the block's matrix
   for the current frame, to 0.000000 in two consecutive frames. So the motion data is baked: a matrix per part
   per frame, in the rider's root space.
-- **Open:** frame counts per motion, the motion list per situation, bike parts (0x200CF0), the selection screen.
+- 199 motions (table 0x45250..0x4556C), 15 parts each, block sizes consistent per motion: 20 to 160 frames.
+  All 201,345 matrices are rotation + translation (column lengths 1 +- 0.00008, dot products < 0.00015).
+- Playback (measured, punch = motion 86): 1.2 motion frames per 57.52 Hz game frame (6 per 5) = 69.0 per second.
+- Race motions are shared: GUNZ and I-O both used motion 1, ROBIN motion 2 (40 frames, shown at frame 39).
+  Selection-screen pose: motion `prog[0x8CB10 + 4n]` (ROBIN n=0 189, GUNZ n=1 190, GEILA n=2 191, I-O n=3 192),
+  frame 0 (the platform turns, the pose does not).
+- Rider root = bike body x scale 0.1 (riders are modelled at 10x), plus a small speed-driven lift (0.3 x a speed
+  value, 0.0029 in the traced frame).
 
-## 10. Open
+## 10. Bikes (verified on racers 0, 1, 3)
+
+- Bike row: `prog[0xCF050 + 4n]` -> 12 model numbers (23 rows exist; `0xCF090` holds a second set, which the
+  game uses when: **open**). Slots 0-4 are the body at decreasing detail (e.g. 192, 110, 98, 64, 10 polygons),
+  7-9 shadows (projected onto the ground, not rigid).
+- Drawn in a race: slot 0 at the body origin, slot 5 at the floats `prog[0xE650 + 12n]`, slot 11 at
+  `prog[0xE6D0 + 12n]`, each turned about the bike's x axis by code (wheel spin; rest = 0). Shadow offset
+  `prog[0xE750 + 12n]`. Rider root offset table `prog[0xE850 + 12n]`.
+- Selection screen (routine 0x8DEB0 / 0x8DA44): the bike is whole high-detail models drawn with one matrix,
+  e.g. ROBIN 0x119E + 0x119F (+ floor 0x11C6); GUNZ 0x11A0/0x11A1, GEILA 0x11A2/0x11A3, I-O 0x11AB/0x11AC.
+  Only these four characters can be selected; the other part lists are computer racers.
+- Selection screen windows: bike/rider (focal 500, centre 256, 282), stat icons (model 0x12B6), helmet portrait
+  (models 0x120E/0x120F, light (0.1, 0.1, 0.99)). All drawn in geometrizer mode 0 (no specular); the selection
+  frame also rewrites texture-parameter entry 28 (diffuse 255, ambient 0x40).
+- Layering: model 0x119F is drawn over 0x119E with the same matrix; its lettering sits up to 0.006 off the body
+  surface. Which of two overlapping polygons the hardware shows follows their sort keys (mode 1 nearest point is
+  drawn after mode 2 farthest point), not the list order. Checked by ray casts from the game's camera: the
+  lettering is in front of its base polygon and nothing else covers it. The body quads are not flat (corners off
+  their plane by ~0.002), so the exporter measures a base polygon from its frontmost corner before placing a
+  layer in front of it (tools/m2export.py parse_model); with that, ROBIN's "Jacinth" and I-O's "JUPITER" export
+  whole, as in the game.
+
+- Chrome (verified): the selection bikes are drawn with texture point / header addresses in the geometrizer's
+  texture RAM (bit 23 set, e.g. ROBIN 0x808040 / 0x808E8A), not the model table's ROM ones. The game rewrites
+  that RAM every frame with one op 0x04 (3,706 words for ROBIN; written by 0x240D0..0x24450 from a list at data
+  0x28B4890): between consecutive frames about 1,600 bytes change, and the headers there select a reflection
+  texture (e.g. 40D2/0085/1C08/0340 instead of the ROM's 40D3/0085/08B0/0340). So the chrome is a reflection
+  mapping recomputed per frame. Race bikes use ROM addresses (no chrome).
+- Chrome coordinates (verified word for word, all 4 selection bikes; ROBIN at frames 785/800/830/870):
+  - Env records: `data[0x28B4890 + 4i]` (zero-terminated) -> `{model, vertices, corners, headers, corner->vertex
+    (u32 each), positions (3 floats), normals x 16384 (3 floats), headers (2 words each)}`; e.g. ROBIN 0x119E:
+    544 vertices, 1,829 corners, 12 headers. Requests (0x245C0 / 0x24770) keep an object slot (64 bytes at
+    0x517AC0) with pointers to its three angles (selection: object +0x44, +0x40, +0x4C).
+  - Each frame (task 0x24380 -> 0x23D00) the i960 calls TGP function 0x21 (write 0x2121 to 0x880210), sends
+    `0x0A801515, angle(+0x44), 0x0A001414, angle(+0x40), 0x0B001616, angle(+0x4C)` (16-bit angles; on the
+    selection screen only the first is non-zero) and then `0x0D001A1A, x, y, z` per env normal, reading back
+    x', y', z'. With the other two angles 0: x' = cos a * x - sin a * z (float32 products and difference, with
+    the TGP's own cos/sin, which differ from correctly rounded values by 1 ulp at ~466 of the 65,536 angles),
+    y' = y exactly (checked for all 65,536 angles by running the TGP; capture build `M2_TGPCOS=<frame>`
+    writes the table, tgpcos.bin).
+  - The i960 stores `int(y' + 16384.0)` and `int(x' + 16384.0)`, then per corner (corner->vertex table) scales
+    them by the env texture's size (table 0x28B4960: 128 -> >> 5, 256 -> >> 4, 32 -> >> 7, else * size >> 12,
+    i.e. 0..8 * size) and sends corner k as the texture point (v from y', u from x') at texture RAM word
+    0x8040 + 2k, followed by the headers. The geometrizer interpolates these per-corner points.
+  - Selection screen: angle(+0x44) advances 64 per frame and equals 0x7C30 (174.6387 deg) minus the bike's yaw
+    about its model y axis in the camera's frame. The camera does not enter the coordinates.
+  - Exports: tools/m2chars.py (`--tgpcos`) finds each corner's env normal (env record vertex at the corner's
+    position), recovers the draw's angle from the dumped texture points (checked on every corner) and writes the
+    normals / 16384 as TEXCOORD_1/2/3 (u) plus node extras `env_angle`; tools/m2selblend.py builds a Blender scene
+    whose Geometry Nodes repeat the game's steps per corner from the object's current yaw (verified: exported
+    pose and 9 turned angles per bike, 0 corners differ; render identical to the dumped coordinates).
+- Selection turntable (verified, ROBIN frames 785/800/830/870): the bike window (window 1: viewport x 8..506,
+  y 154..474, centre 256, 282, focal 500; with the CRTC offset -8, 90 the centre is the screen centre and 3D ends
+  at screen row 320) holds the bike, its lettering, the floor disc and the rider, all turning rigidly about the
+  bike's y axis (each part's matrix relative to the bike is unchanged; the rider does not animate). One turn is
+  65,536 / 64 = 1,024 frames (17.8 s at 57.52 Hz). tools/m2chars.py `--exact <state>:<trace>:<window>` writes the
+  window in camera space with its shading data and env normals; tools/m2selspin.py animates it with the game's
+  shading (tools/m2blend.py materials, normal and point in object space) and chrome.
+
+## 11. Open
 
 - Which part of a stage list the game draws per frame.
-- Bike and rider part hierarchies (joint order, parent links).
-- Motion data format and where it lives; to be checked by rebuilding part matrices from the data and comparing
-  them with the matrices the game sends (as Moongate's `motverify.py` did).
-- The polygon palette loader, and the per-model data behind the pointer run at prog 0x6D480.
+- The polygon palette loader (the exports take palettes from state dumps), and the per-model data behind the
+  pointer run at prog 0x6D480.
+- What selects the second part lists (0x354C0), the second bike rows (0xCF090), part lists 12-15.
+- Which motion is used in which situation (the motion table is shared by all racers).

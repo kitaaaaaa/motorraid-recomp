@@ -27,7 +27,7 @@ MODEL_TABLE = 0x4F500
 MODEL_COUNT = 7671
 STAGE_LISTS = 0x2990840   # data ROM: per stage {count, list of model ids}
 TEX_PARAMS = 0x2F010      # prog ROM: 32 x {diffuse | ambient << 8 | spec scale << 16 | spec control << 24, coef}
-DECAL_LIFT = 0.05         # model units per layer (the hardware sorts polygons instead of depth-testing)
+DECAL_LIFT = 0.0002          # layer lift, as a fraction of the model size (the hardware sorts instead of depth-testing)
 
 
 def u32(b, a):
@@ -49,7 +49,15 @@ class Rom:
     def model(self, i):
         return struct.unpack_from('<4I', self.prog, MODEL_TABLE + 16 * i)
 
+    geotex = None   # the geometrizer's texture RAM (state dump geotex.bin), for addresses with bit 23 set
+
     def tex16(self, a):
+        """Texture point / header word, as the geometrizer reads it (src/video/m2geo.c tex16): bit 23 set =
+        its texture RAM (which the game rewrites through op 0x04), else the texture ROM."""
+        if a & 0x800000:
+            if self.geotex is None:
+                raise ValueError('texture RAM address %06x needs a geotex.bin state dump' % a)
+            return struct.unpack_from('<H', self.geotex, (a & 0xFFFF) * 2)[0]
         return struct.unpack_from('<H', self.tex, (a & 0x3FFFFF) * 2)[0]
 
     def stage_models(self, s):
@@ -68,9 +76,74 @@ def sext5(v):
     return v - 32 if v & 0x10 else v
 
 
-def parse_model(rom, idx):
-    """Drawn polygons of model idx: list of (verts, uvs (texels), th (4 u16), attr, stored normal)."""
+def sort_ranks(polys):
+    """Per polygon, how near its sort depth is taken (attr bits 10-11): 2 = nearest point (mode 1),
+    1 = farthest point (mode 2), 0 = farthest of all (mode 3); mode 0 takes the previous polygon's."""
+    ranks, prev = [], 1
+    for verts, uvs, th, attr, normal in polys:
+        r = {1: 2, 2: 1, 3: 0}.get((attr >> 10) & 3, prev)
+        ranks.append(r)
+        prev = r
+    return ranks
+
+
+def model_planes(polys):
+    """(unit normal, offset, corners, sort rank) of each polygon, for layering a model drawn later with the
+    same matrix."""
+    out = []
+    for (verts, uvs, th, attr, n), r in zip(polys, sort_ranks(polys)):
+        ln = (n[0] ** 2 + n[1] ** 2 + n[2] ** 2) ** 0.5 or 1.0
+        u = (n[0] / ln, n[1] / ln, n[2] / ln)
+        # quads need not be flat: the offset is the frontmost corner's (visible side = smaller offset), so a
+        # layer placed in front of it is in front of the whole drawn surface
+        out.append((u, min(u[0] * v[0] + u[1] * v[1] + u[2] * v[2] for v in verts), verts, r))
+    return out
+
+
+def _covers(u, base, pt):
+    """pt (projected onto the base polygon's plane, normal u) lies inside the convex base polygon."""
+    sgn = None
+    for a, b in zip(base, base[1:] + base[:1]):
+        e = [b[i] - a[i] for i in range(3)]; w = [pt[i] - a[i] for i in range(3)]
+        s = (e[1] * w[2] - e[2] * w[1]) * u[0] + (e[2] * w[0] - e[0] * w[2]) * u[1] + (e[0] * w[1] - e[1] * w[0]) * u[2]
+        if abs(s) < 1e-12:
+            continue
+        if sgn is None:
+            sgn = s > 0
+        elif (s > 0) != sgn:
+            return False
+    return True
+
+
+def _base_under(verts, normal, under, tol):
+    """The earlier polygon this one is drawn over: parallel (same facing), within tol of its plane, covering
+    the centre. Returns ((unit normal, offset), its sort rank) or None."""
+    ln = (normal[0] ** 2 + normal[1] ** 2 + normal[2] ** 2) ** 0.5 or 1.0
+    n = (normal[0] / ln, normal[1] / ln, normal[2] / ln)
+    c = [sum(v[i] for v in verts) / len(verts) for i in range(3)]
+    best = None
+    for u, d, base, r in under:
+        if u[0] * n[0] + u[1] * n[1] + u[2] * n[2] < 0.999:
+            continue
+        dist = u[0] * c[0] + u[1] * c[1] + u[2] * c[2] - d
+        if abs(dist) > tol or (best and abs(dist) >= abs(best[2])):
+            continue
+        if _covers(u, base, [c[i] - dist * u[i] for i in range(3)]):
+            best = (u, d, dist, r)
+    return ((best[0], best[1]), best[3]) if best else None
+
+
+def parse_model(rom, idx, under=None, raw=False, addrs=None):
+    """Drawn polygons of model idx: list of (verts, uvs (texels), th (4 u16), attr, stored normal).
+
+    under: polygons (model_planes) of models drawn earlier with the same matrix. A polygon parallel to one of
+    them, over it and within 0.5% of the model size of its plane is drawn over it by the hardware (the game sorts
+    instead of depth-testing; the selection bikes' lettering sits up to 0.2% behind the body surface): it is
+    put onto that plane and lifted one layer. raw: no lifting or snapping at all. addrs: (texture points,
+    texture headers) to use instead of the model table's, e.g. those of the game's draw command."""
     tpa, tha, oba, count = rom.model(idx)
+    if addrs:   # the texture point / header addresses of the game's actual draw command (op 0x01)
+        tpa, tha = addrs
     if not (oba & 0x800000) or count == 0:
         return []
     a = (oba & 0x7FFFFF) * 4
@@ -81,7 +154,7 @@ def parse_model(rom, idx):
     p0 = point(a); p1 = point(a + 12); a += 24
     polys = []
     level = 0   # z-sort mode 0 shares the previous polygon's sort depth and draws over it
-    seen = {}   # corner set -> polygons already on it
+    levels = []  # per drawn polygon: its z-sort mode 0 chain depth
     for _ in range(count):
         attr = u32(pb, a)
         if attr & 3 == 0:
@@ -101,18 +174,10 @@ def parse_model(rom, idx):
         tpa += 2 * len(verts)
         tha += sext5(attr >> 12) * 4
         level = level + 1 if (attr >> 10) & 3 == 0 else 0
-        # a polygon on exactly the same corners as earlier ones is a layer drawn over them (same sort key,
-        # later in the list), e.g. the chevrons over their dark base
-        key = frozenset((round(x, 3), round(y, 3), round(z, 3)) for x, y, z in verts)
-        layer = max(level, seen.get(key, 0))
-        seen[key] = seen.get(key, 0) + 1
-        if layer:   # lift layers off their base towards the visible side (against the stored normal)
-            ln = (normal[0] ** 2 + normal[1] ** 2 + normal[2] ** 2) ** 0.5 or 1.0
-            d = DECAL_LIFT * layer / ln
-            verts = [(x - normal[0] * d, y - normal[1] * d, z - normal[2] * d) for x, y, z in verts]
         # not drawn by the hardware: link bits 0 (geometrizer culls them) and renderer 1 (renderer discards)
         if (attr >> 8) & 3 and ((th[0] >> 13) & 3) != 1:
             polys.append((verts, uvs, th, attr, normal))
+            levels.append(level)
         link = (attr >> 8) & 3
         if link in (0, 2):
             p0, p1 = p2, p3
@@ -120,7 +185,65 @@ def parse_model(rom, idx):
             p1 = p2
         else:
             p0 = p3
-    return polys
+    if raw or not polys:
+        return polys
+    # Layers. The hardware sorts polygons instead of depth-testing, so a polygon parallel to an earlier one (of
+    # this model, or of a model drawn before it with the same matrix), over it and within 0.5% of the model size
+    # of its plane is drawn on top of it. Each such polygon goes onto the plane of the topmost one it lies on,
+    # one layer above it; z-sort mode 0 chains also count as layers. A depth-buffered viewer then shows the same.
+    xs = [v for p in polys for v in p[0]]
+    diag = sum((max(v[i] for v in xs) - min(v[i] for v in xs)) ** 2 for i in range(3)) ** 0.5
+    tol = 0.005 * diag
+    under_tol = 0.0
+    if under:
+        cs = [q for _, _, base, _ in under for q in base]
+        under_tol = 0.005 * sum((max(q[i] for q in cs) - min(q[i] for q in cs)) ** 2 for i in range(3)) ** 0.5
+    # Which of two overlapping polygons the hardware draws on top follows their sort depth (src/video/m2geo.c
+    # process_polygon zvalue, attr bits 10-11): mode 1 = nearest point, 2 = farthest point, 3 = farthest of all,
+    # 0 = the previous polygon's depth (drawn after it). On a shared surface a nearer key is drawn later, so:
+    # rank 3 < 2 < 1, mode 0 takes the previous polygon's rank; equal ranks keep the list order.
+    ranks = sort_ranks(polys)
+    info = []   # (unit normal, plane offset, centre, ln)
+    for verts, uvs, th, attr, normal in polys:
+        ln = (normal[0] ** 2 + normal[1] ** 2 + normal[2] ** 2) ** 0.5 or 1.0
+        n = (normal[0] / ln, normal[1] / ln, normal[2] / ln)
+        info.append((n, min(n[0] * v[0] + n[1] * v[1] + n[2] * v[2] for v in verts),   # frontmost corner
+                     [sum(v[i] for v in verts) / len(verts) for i in range(3)], ln))
+
+    def overlap(i, j):   # i lies over j or j over i, on the same surface
+        ni, di, ci, _ = info[i]; nj, dj, cj, _ = info[j]
+        if ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2] < 0.999:
+            return False
+        dist = nj[0] * ci[0] + nj[1] * ci[1] + nj[2] * ci[2] - dj
+        if abs(dist) > tol:
+            return False
+        return (_covers(nj, polys[j][0], [ci[k] - dist * nj[k] for k in range(3)]) or
+                _covers(ni, polys[i][0], [cj[k] - (ni[0] * cj[0] + ni[1] * cj[1] + ni[2] * cj[2] - di) * ni[k] for k in range(3)]))
+    # Each layered polygon is placed one step (unit) in front of the FINAL position of the polygon it is drawn
+    # over (or one step behind it when it sorts under it), so the steps stack the way the hardware orders them.
+    # Planes are (unit normal u, offset d) with the visible side towards -u: in front = smaller d.
+    unit = DECAL_LIFT * max(diag, under_tol / 0.005 if under else 0.0)
+    final = [None] * len(polys)   # (u, d) of each polygon's final plane, when it was moved
+    for i in sorted(range(len(polys)), key=lambda i: (ranks[i], i)):   # bottom to top
+        verts, uvs, th, attr, normal = polys[i]
+        if under:
+            b = _base_under(verts, normal, under, under_tol)
+            if b:   # a model drawn earlier with the same matrix (its final, already layered planes)
+                (u, d), br = b
+                final[i] = (u, d - unit if ranks[i] >= br else d + unit)
+        for j in range(len(polys)):
+            if j == i or (ranks[j], j) > (ranks[i], i) or not overlap(i, j):
+                continue
+            u, d = final[j] if final[j] else (info[j][0], info[j][1])   # j is below i
+            if final[i] is None or d - unit < final[i][1]:
+                final[i] = (u, d - unit)
+    out = []
+    for i, (verts, uvs, th, attr, normal) in enumerate(polys):
+        if final[i]:
+            u, d0 = final[i]
+            verts = [tuple(v[k] - (u[0] * v[0] + u[1] * v[1] + u[2] * v[2] - d0) * u[k] for k in range(3)) for v in verts]
+        out.append((verts, uvs, th, attr, normal))
+    return out
 
 
 class State:
@@ -130,6 +253,8 @@ class State:
         self.luma = rd('luma.bin')
         self.pal = rd('pal.bin')
         self.xlat = rd('xlat.bin')
+        gp = os.path.join(d, 'geotex.bin')
+        self.geotex = open(gp, 'rb').read() if os.path.exists(gp) else None
 
     def texel(self, s, bx, by, x, y):
         x2, y2 = bx + x, by + y

@@ -430,6 +430,8 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
 
 int m2geo_dump_frame = -1;   /* set by the host: dump this frame's commands */
 uint32_t m2geo_course_cam[12];   /* capture */
+int m2geo_trace_frame = -1;      /* capture: M2_GEOTRACE */
+const uint16_t *m2geo_texture_ram(void) { return R.texture_ram; }   /* capture: geometrizer texture RAM (0x10000 u16) */
 static int dump_left;
 
 void m2geo_parse(const M2GeoSources *src, M2Frame *out)
@@ -460,6 +462,16 @@ void m2geo_parse(const M2GeoSources *src, M2Frame *out)
             extern uint32_t geo_chain[0x8000][4];
             uint32_t o = (uint32_t)(in - 1 - base);
             if (((op >> 23) & 0x1f) == 0x0b && geo_chain[o][0] == 0x9b68c) memcpy(m2geo_course_cam, in, 48);
+        }
+        if (parsed - 1 == m2geo_trace_frame) {   /* capture (M2_GEOTRACE=<list>): each command with its writers, for tools/m2chars.py */
+            extern uint32_t geo_chain[0x8000][4];
+            uint32_t o = (uint32_t)(in - 1 - base), k = (op >> 23) & 0x1f;
+            int nw = (k == 0x01 || k == 0x11) ? 4 : (k == 0x0b || k == 0x1b) ? 12 : (k == 0x0c || k == 0x1c) ? 3 : (k == 0x03 || k == 0x13) ? 6 : (k == 0x09 || k == 0x19) ? 2 : k == 0x06 ? 2 + 2 * (int)in[1] : (k == 0x07 || k == 0x17) ? 1 : (k == 0x0a || k == 0x1a) ? 3 : (k == 0x16) ? 1 : (k == 0x02 || k == 0x12) ? 8 : (k == 0x04) ? 3 : (k == 0x05 || k == 0x15) ? 2 : (k == 0x08 || k == 0x18) ? 1 : -1;
+            if (nw > 0) {
+                fprintf(stderr, "T %05x op %02x mode %u by %08x %08x %08x %08x :", o * 4, k, (unsigned)G.mode, geo_chain[o][0], geo_chain[o][1], geo_chain[o][2], geo_chain[o][3]);
+                for (int j = 0; j < nw; j++) fprintf(stderr, " %08x", in[j]);
+                fprintf(stderr, "\n");
+            }
         }
         in = geo_command(op, in, end, &done);
         if (in > end) break;

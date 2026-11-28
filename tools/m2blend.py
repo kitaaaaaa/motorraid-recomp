@@ -10,7 +10,8 @@ space, src/video/m2geo.c luminance without specular):
   dotl = normal.z, dotp = normal . point (camera space, point = the polygon's third vertex)
   brightness = floor(clamp(ambient + diffuse * (|dotl| if dotl * dotp >= 0 else 0), 0, 255))
 then looks up its colour table: x = blended texel value >> 1, y = brightness (src/video/m2video.c).
-Model 2 camera space is Blender camera space with z negated, so dotl = -n.z and dotp = n . p there.
+Blender's shader camera space (Vector Transform 'CAMERA') looks along +z like Model 2's (measured: with z negated
+the lit test failed and only the ambient remained), so dotl = n.z and dotp = n . p there.
 The optional camera is a geometrizer matrix (12 hex words: rotation m0..m8, translation m9..m11),
 focal length 280 over a 496 x 384 screen.
 """
@@ -53,22 +54,23 @@ def image(nt, path, closest, extension='EXTEND', colour=False):
     return n
 
 
-def make_material(m, d):
+def make_material(m, d, space='WORLD'):
+    """space: where the m2_n / m2_p attributes are given (OBJECT when the objects move, e.g. tools/m2selspin.py)."""
     mat = bpy.data.materials.new(m['name'])
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
     # brightness from the camera
     tn = nt.nodes.new('ShaderNodeVectorTransform'); tn.vector_type = 'VECTOR'
-    tn.convert_from, tn.convert_to = 'WORLD', 'CAMERA'
+    tn.convert_from, tn.convert_to = space, 'CAMERA'
     nt.links.new(attr(nt, 'm2_n'), tn.inputs[0])
     tp = nt.nodes.new('ShaderNodeVectorTransform'); tp.vector_type = 'POINT'
-    tp.convert_from, tp.convert_to = 'WORLD', 'CAMERA'
+    tp.convert_from, tp.convert_to = space, 'CAMERA'
     nt.links.new(attr(nt, 'm2_p'), tp.inputs[0])
     sep = nt.nodes.new('ShaderNodeSeparateXYZ'); nt.links.new(tn.outputs[0], sep.inputs[0])
     dot = nt.nodes.new('ShaderNodeVectorMath'); dot.operation = 'DOT_PRODUCT'
     nt.links.new(tn.outputs[0], dot.inputs[0]); nt.links.new(tp.outputs[0], dot.inputs[1])
-    dotl = node_math(nt, 'MULTIPLY', sep.outputs['Z'], -1.0)
+    dotl = sep.outputs['Z']
     prod = node_math(nt, 'MULTIPLY', dotl, dot.outputs['Value'])
     lit = node_math(nt, 'GREATER_THAN', prod, -1e-30)                  # dotl * dotp >= 0
     diff = node_math(nt, 'MULTIPLY', node_math(nt, 'ABSOLUTE', dotl), lit)
@@ -83,7 +85,7 @@ def make_material(m, d):
     if m['textured']:
         ws, wt = m['wrap']
         ext = 'MIRROR' if 'mirror' in (ws, wt) else ('REPEAT' if 'repeat' in (ws, wt) else 'EXTEND')
-        val = image(nt, os.path.join(d, m['value']), False, ext)
+        val = image(nt, os.path.join(d, m['value']), True, ext)   # nearest texel (no filtering), as asked
         uv = nt.nodes.new('ShaderNodeUVMap'); nt.links.new(uv.outputs[0], val.inputs[0])
         step = node_math(nt, 'FLOOR', node_math(nt, 'DIVIDE', node_math(nt, 'MULTIPLY', val.outputs['Color'], 255.0), 2.0))
         x = node_math(nt, 'DIVIDE', node_math(nt, 'ADD', step, 0.5), 128.0)
