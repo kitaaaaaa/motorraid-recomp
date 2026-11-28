@@ -19,6 +19,7 @@
 #include "../board/m2io.h"
 #include "../platform/input_win.h"
 #include "../video/m2video.h"
+#include "../video/m2geo.h"
 
 
 /* ---------------- settings ---------------- */
@@ -71,8 +72,8 @@ static void port_save(void)
     FILE *f = fopen(port_ini, "w");
     if (!f) return;
     fprintf(f, "# Motor Raid port options (the arcade settings are in the EEPROM file)\nsegal_unlocked=%d\nalt_color=%d\n"
-            "# graphics\nmax_detail=%d\ninfinite_draw=%d\ndither=%d\ntexture_filter=%d\n",
-            m2_segal_unlocked, m2_alt_color, m2_max_detail, m2_inf_draw, g_dither, g_filter);
+            "# graphics\nmax_detail=%d\ninfinite_draw=%d\ndither=%d\ntexture_filter=%d\nshallow_road=%d\n",
+            m2_segal_unlocked, m2_alt_color, m2_max_detail, m2_inf_draw, g_dither, g_filter, m2geo_shallow_fill);
     fclose(f);
 }
 
@@ -90,6 +91,7 @@ void menu_init(const char *path)
         else if (sscanf(line, "infinite_draw=%d", &v) == 1) m2_inf_draw = v != 0;
         else if (sscanf(line, "dither=%d", &v) == 1) g_dither = v < 0 || v > 2 ? 1 : v;
         else if (sscanf(line, "texture_filter=%d", &v) == 1) g_filter = v != 0;
+        else if (sscanf(line, "shallow_road=%d", &v) == 1) m2geo_shallow_fill = v != 0;
     fclose(f);
     m2video_options(g_dither, g_filter);
 }
@@ -106,10 +108,11 @@ static const char *kColor[] = { "NORMAL", "ALTERNATE" };
 static const char *kDetail[] = { "ORIGINAL", "MAXIMUM" };
 static const char *kDraw[] = { "ORIGINAL", "INFINITE" };
 static const char *kDither[] = { "OFF", "ORIGINAL", "SCALED" };
+static const char *kShallow[] = { "ORIGINAL", "FILLED" };
 static char kRaceText[22][12];
 static const char *kRace[22];
 
-enum { I_REC, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
+enum { I_REC, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
 typedef struct { const char *label, *help; int kind, rec, n; const char **names; } Item;
 static const Item kItems[] = {
     { "LANGUAGE", "Region (test menu COUNTRY): text now, coin rules at the next start", I_REC, REC_COUNTRY, 5, kCountry },
@@ -131,6 +134,7 @@ static const Item kGfx[] = {
     { "DRAW DISTANCE", "INFINITE: the whole course and its objects every frame", I_DRAW, 0, 2, kDraw },
     { "DITHER", "Translucent polygons: OFF blends, ORIGINAL arcade pixels, SCALED fine", I_DITHER, 0, 3, kDither },
     { "TEXTURE FILTER", "ON: the hardware's bilinear filtering; OFF: sharp texels", I_FILTER, 0, 2, kOnOff },
+    { "SHALLOW ROAD", "FILLED: no gaps where the road is seen nearly edge-on (arcade: ORIGINAL)", I_SHALLOW, 0, 2, kShallow },
     { "BACK", "Back to the settings", I_BACK, 0, 0, NULL },
 };
 enum { NGFX = sizeof kGfx / sizeof kGfx[0] };
@@ -146,6 +150,7 @@ static int item_get(const Item *it)
     case I_DRAW: return m2_inf_draw;
     case I_DITHER: return g_dither;
     case I_FILTER: return g_filter;
+    case I_SHALLOW: return m2geo_shallow_fill;
     }
     return 0;
 }
@@ -161,6 +166,7 @@ static void item_set(const Item *it, int v)
     case I_DRAW: m2_inf_draw = v; port_save(); break;
     case I_DITHER: g_dither = v; m2video_options(g_dither, g_filter); port_save(); break;
     case I_FILTER: g_filter = v; m2video_options(g_dither, g_filter); port_save(); break;
+    case I_SHALLOW: m2geo_shallow_fill = v; port_save(); break;
     }
 }
 

@@ -42,6 +42,7 @@ static struct {
 static const M2GeoSources *S;
 static M2Frame *F;
 int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
+int m2geo_shallow_fill;   /* graphics option SHALLOW ROAD: drop a polygon as facing away only when its corners agree */
 
 /* ---------------- helpers ---------------- */
 static void xform_point(V3 *p, const float *m)
@@ -291,6 +292,7 @@ static void parse_object(const uint32_t *in, uint32_t count, int normals, int sp
     V3 p0, p1, p2, p3, point, normal;
     point = read_point(&in); xform_point(&point, G.matrix); p0 = point; focus(&point); push_point(point);
     point = read_point(&in); xform_point(&point, G.matrix); p1 = point; focus(&point); push_point(point);
+    V3 r0 = p0, r1 = p1, r3 = p1;   /* the rasterizer's vertex slots (process_polygon): first, second, fourth */
     for (uint32_t i = 0; i < count && in + 16 <= end; i++) {
         uint32_t attr = *in++;
         push(attr & 0x0003ffff);
@@ -302,8 +304,32 @@ static void parse_object(const uint32_t *in, uint32_t count, int normals, int sp
         p2 = point;
         if (!normals) { normal = cross3(p0, p1, p2); normalize3(&normal); }
         float dotl = dot3(normal, G.light), dotp = dot3(normal, point);
+        int away = dotp < 0;
+        /* SHALLOW ROAD: the hardware takes "facing away" from the stored normal alone; seen nearly edge-on, a
+         * slightly tilted stored normal drops polygons that do face the camera (gaps where a road crests).
+         * With the option, a polygon is dropped only when the plane through its first three corners (as the
+         * rasterizer holds them), oriented by the stored normal, faces away too. */
+        V3 c2 = point;
+        if (away && m2geo_shallow_fill) {
+            /* the rasterizer's corners v0..v3 = r1, r0, p2, p3, drawn as triangles (v0, v1, v2) and (v0, v2, v3);
+             * a quad is kept if either half faces the camera (crests make road quads non-planar) */
+            V3 g = cross3(r1, r0, c2);
+            if (dot3(g, normal) < 0) { g.x = -g.x; g.y = -g.y; g.z = -g.z; }
+            if (dot3(g, c2) >= 0) away = 0;
+            if (away && (attr & 1)) {
+                const uint32_t *ahead = in;
+                V3 c3 = read_point(&ahead);
+                xform_point(&c3, G.matrix);
+                V3 h = cross3(r1, c2, c3);
+                if (dot3(h, normal) < 0) { h.x = -h.x; h.y = -h.y; h.z = -h.z; }
+                if (dot3(h, c3) >= 0) away = 0;
+            }
+        }
         focus(&point);
-        int32_t luma = (int32_t)luminance(attr, normal, dotl, dotp, specular) + (dotp >= 0 ? 0 : 0x100);
+        /* the lighting also reads the side from the stored normal (light and camera on opposite sides =
+         * ambient only): a polygon kept by SHALLOW ROAD is lit as the front face it is */
+        float side = (dotp < 0 && !away) ? -dotp : dotp;
+        int32_t luma = (int32_t)luminance(attr, normal, dotl, side, specular) + (away ? 0x100 : 0);
         float distance = G.coef[attr >> 27] * fabsf(dotp) * G.lod;
         push((uint32_t)luma << 15);
         push(f2u(distance) >> 8);
@@ -313,6 +339,13 @@ static void parse_object(const uint32_t *in, uint32_t count, int normals, int sp
         } else {
             in += 3;
             p3 = p2;
+        }
+        /* the rasterizer's slots for the next polygon: a triangle copies its third corner into the fourth */
+        r3 = (attr & 1) ? p3 : c2;
+        switch ((attr >> 8) & 3) {
+        case 0: case 2: r0 = c2; r1 = r3; break;
+        case 1: r1 = c2; break;
+        case 3: r0 = r3; break;
         }
         if (!normals) {
             switch ((attr >> 8) & 3) {

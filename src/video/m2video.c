@@ -3,7 +3,10 @@
  * native Model 2 renderer (moon/src/moon_native.cpp) and rewired to the arcade's tile RAM layout;
  * behaviour follows MAME's segaic24 draw_common/draw_rect and model2 screen_update.
  * Polygons: projection, order and viewport as MAME's model2_v.cpp; texel fetch, bilinear filter,
- * mip levels, microtexture, translucency, luma and colour lookup as MAME's model2rd.ipp.
+ * mip levels, microtexture, translucency, luma and colour lookup as MAME's model2rd.ipp, except the deepest
+ * mip level: MAME goes down to 2x2, but the game never stores a level past 5 (measured on a race frame's
+ * texture RAM, every texture on screen: levels 0-5 are scaled copies of level 0, e.g. a 512x256 road to
+ * 16x8; levels 6 and 7 are all zero), so a level past 5 reads texel 0 (a flat dark band on far road).
  * Everything is drawn at the native 496x384, then scaled to the window. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -206,7 +209,7 @@ static const char *kPolyFs =
     "        bool utex = ((th0 >> 12) & 1u) != 0u;\n"
     "        utexminlod = int((th0 >> 10) & 3u);\n"
     "        utexx = int((th2 >> 13) & 1u) * 128; utexy = int((th2 >> 14) & 3u) * 128;\n"
-    "        int maxLevel = findMSB(min(texw, texh)) - 1;\n"
+    "        int maxLevel = min(findMSB(min(texw, texh)) - 1, 5);   /* the game stores mips to level 5 at most (below) */\n"
     "        float z = 1.0 / gl_FragCoord.w;\n"
     "        int mml = -h.w + fastLog2(z);\n"
     "        int level = clamp(mml >> 7, 0, maxLevel);\n"

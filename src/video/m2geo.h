@@ -30,6 +30,7 @@ typedef struct M2GeoSources {
 } M2GeoSources;
 
 extern int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
+extern int m2geo_shallow_fill;   /* graphics option SHALLOW ROAD (src/video/m2geo.c parse_object) */
 
 /* Runs MAME's geo_parse over the list: render_frame_start, then every command until END. */
 void m2geo_parse(const M2GeoSources *src, M2Frame *out);
