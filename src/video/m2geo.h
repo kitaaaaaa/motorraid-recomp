@@ -29,6 +29,8 @@ typedef struct M2GeoSources {
     uint32_t master_z_clip;                /* 0x181c000; 0xff = off */
 } M2GeoSources;
 
+extern int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
+
 /* Runs MAME's geo_parse over the list: render_frame_start, then every command until END. */
 void m2geo_parse(const M2GeoSources *src, M2Frame *out);
 

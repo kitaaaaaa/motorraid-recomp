@@ -1,9 +1,19 @@
 /* Motor Raid: windowed build. Runs the recompiled game and shows its 2D tilemap layer each frame.
- * usage: motoraid.exe [rom folder] [--no-gamma] [--scale N] */
+ * usage: motoraid.exe [rom folder] [--no-gamma] [--scale N] [--res N|auto] [--aspect W:H]
+ *   --scale N     window size, N x 384 lines (default 2)
+ *   --res N|auto  internal resolution, N x 384 lines, or auto to match the window (default 1)
+ *   --aspect W:H  widescreen, e.g. 16:9 or 21:9: the 4:3 picture is widened at the sides and HUD
+ *                 elements move out to the screen edges (default: the arcade's 496x384)
+ *   Alt+Enter     toggles borderless fullscreen
+ *   --record N    write N frames as raw bottom-up BGR (window size) to stdout, as fast as it runs,
+ *                 with the sound board in step (M2_WAV=file.wav keeps its audio), then exit */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <io.h>
+#include <fcntl.h>
 #include "board/model2.h"
+#include "board/m2io.h"
 #include "video/glload.h"
 #include "video/m2video.h"
 #include "platform/input_win.h"
@@ -15,6 +25,7 @@ static LARGE_INTEGER freq, next_tick;
 static double frame_ticks;
 static uint64_t shot_frame;
 static const char *shot_path;
+static uint64_t record_frames;   /* --record N: raw frames to stdout, unpaced, sound in lockstep */
 
 /* --shot: save the back buffer as a 24-bit BMP, then exit */
 static void save_shot(int w, int h)
@@ -45,17 +56,69 @@ static void save_shot(int w, int h)
     ExitProcess(0);
 }
 
+/* Alt+Enter: borderless fullscreen on the window's monitor, and back */
+static void toggle_fullscreen(HWND h)
+{
+    static WINDOWPLACEMENT saved = { sizeof saved };
+    LONG style = GetWindowLongA(h, GWL_STYLE);
+    if (style & WS_OVERLAPPEDWINDOW) {
+        MONITORINFO mi = { sizeof mi };
+        if (!GetWindowPlacement(h, &saved) || !GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
+        SetWindowLongA(h, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    } else {
+        SetWindowLongA(h, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(h, &saved);
+        SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_CLOSE || msg == WM_DESTROY) { ExitProcess(0); }
+    if (msg == WM_SYSKEYDOWN && wp == VK_RETURN && (lp & (1 << 29))) {
+        if (!(lp & (1 << 30))) toggle_fullscreen(h);   /* ignore key repeat */
+        return 0;
+    }
+    if (msg == WM_SYSCHAR && wp == '\r') return 0;   /* no beep */
     return DefWindowProcA(h, msg, wp, lp);
+}
+
+/* test runs: M2_SCRIPT="first-last:input,..." holds an input over a frame range
+ * (coin, start, punch, kick, throttle, brake, left, right) */
+static void script_inputs(void)
+{
+    static const char *s;
+    static int checked;
+    if (!checked) { checked = 1; s = getenv("M2_SCRIPT"); }
+    if (!s) return;
+    const char *p = s;
+    while (*p) {
+        unsigned long long a = 0, b = 0;
+        char name[16] = { 0 };
+        int n = 0;
+        if (sscanf(p, "%llu-%llu:%15[a-z]%n", &a, &b, name, &n) < 3) break;
+        p += n;
+        if (*p == ',') p++;
+        if (m2.frame < a || m2.frame > b) continue;
+        if (!strcmp(name, "coin")) m2_inputs.in0 &= (uint8_t)~0x01;
+        else if (!strcmp(name, "start")) m2_inputs.in0 &= (uint8_t)~0x40;
+        else if (!strcmp(name, "punch")) m2_inputs.in1 &= (uint8_t)~0x10;
+        else if (!strcmp(name, "kick")) m2_inputs.in1 &= (uint8_t)~0x20;
+        else if (!strcmp(name, "throttle")) m2_inputs.analog[0] = 0xff;
+        else if (!strcmp(name, "brake")) m2_inputs.analog[1] = 0xff;
+        else if (!strcmp(name, "left")) m2_inputs.analog[2] = 0xff;
+        else if (!strcmp(name, "right")) m2_inputs.analog[2] = 0x00;
+    }
 }
 
 static void on_frame(void)
 {
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
-    input_update(hwnd);
+    if (!record_frames) input_update(hwnd);
+    script_inputs();
     RECT r;
     GetClientRect(hwnd, &r);
     /* 3D screen offsets: MAME horizontal_sync_w / vertical_sync_w, from the tile chip's sync registers */
@@ -64,6 +127,19 @@ static void on_frame(void)
                    &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs };
     m2video_frame(&in, r.right - r.left, r.bottom - r.top);
     if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top);
+    if (record_frames) {
+        /* bottom-up BGR rows, window size */
+        static uint8_t *px;
+        int w = r.right - r.left, h = r.bottom - r.top;
+        if (!px) px = malloc((size_t)w * h * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, w, h, 0x80E0 /* GL_BGR */, GL_UNSIGNED_BYTE, px);
+        fwrite(px, 1, (size_t)w * h * 3, stdout);
+        if (m2.frame >= record_frames) { fflush(stdout); snd_close_wav(); ExitProcess(0); }
+        SwapBuffers(dc);
+        return;
+    }
     SwapBuffers(dc);
     /* pace to the board's 57.5 Hz */
     LARGE_INTEGER now;
@@ -92,10 +168,17 @@ static void on_frame(void)
 int main(int argc, char **argv)
 {
     const char *roms = "roms";
-    int gamma = 1, scale = 2;
+    int gamma = 1, scale = 2, res = 1;
+    float aspect = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gamma")) gamma = 0;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--res") && i + 1 < argc) { i++; res = !strcmp(argv[i], "auto") ? 0 : atoi(argv[i]); if (res < 0) res = 1; }
+        else if (!strcmp(argv[i], "--aspect") && i + 1 < argc) {
+            float aw = 0, ah = 0;
+            if (sscanf(argv[++i], "%f:%f", &aw, &ah) == 2 && aw > 0 && ah > 0) aspect = aw / ah;
+        }
+        else if (!strcmp(argv[i], "--record") && i + 1 < argc) record_frames = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--shot") && i + 2 < argc) { shot_frame = strtoull(argv[++i], NULL, 10); shot_path = argv[++i]; }
         else roms = argv[i];
     }
@@ -104,7 +187,15 @@ int main(int argc, char **argv)
     if (!shot_path) { freopen("work/motoraid_log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); }
     WNDCLASSA wc = { CS_OWNDC, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_ARROW), NULL, NULL, "motoraid" };
     RegisterClassA(&wc);
-    RECT r = { 0, 0, 496 * scale, 384 * scale };
+    /* widescreen: the arcade picture fills 4:3, the frame grows sideways to the asked shape */
+    int wide_w = 496;
+    if (aspect > 0) {
+        if (aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
+        wide_w = (int)(496.0f * aspect * 0.75f + 0.5f);
+    }
+    m2video_config(wide_w, aspect, res);
+    int ww = aspect > 0 ? (int)(384 * scale * aspect + 0.5f) : 496 * scale;
+    RECT r = { 0, 0, ww, 384 * scale };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     hwnd = CreateWindowA("motoraid", "Motor Raid", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
                          r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
@@ -118,7 +209,8 @@ int main(int argc, char **argv)
     frame_ticks = (double)freq.QuadPart * 656.0 * 424.0 / 16000000.0;
     CreateDirectoryA("nvram", NULL);
     m2_init(roms, "nvram/motoraid_eeprom.bin");
-    if (!snd_start(roms, 1)) fprintf(stderr, "sound board failed to start; running without sound\n");
+    if (record_frames) _setmode(_fileno(stdout), _O_BINARY);
+    if (!snd_start(roms, !record_frames)) fprintf(stderr, "sound board failed to start; running without sound\n");
     m2.on_frame = on_frame;
     i960_run(&m2.cpu);
     return 0;

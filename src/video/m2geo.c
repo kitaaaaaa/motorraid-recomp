@@ -41,6 +41,7 @@ static struct {
 
 static const M2GeoSources *S;
 static M2Frame *F;
+int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
 
 /* ---------------- helpers ---------------- */
 static void xform_point(V3 *p, const float *m)
@@ -213,6 +214,8 @@ static void push(uint32_t in)
         if (R.idx < 6) return;
         R.viewport[0] = sext12(R.cb[0] >> 12); R.viewport[1] = sext12(R.cb[0]);
         R.viewport[2] = sext12(R.cb[1] >> 12); R.viewport[3] = sext12(R.cb[1]);
+        /* widescreen: open full-screen views out sideways (the clip planes follow) */
+        if (R.viewport[2] - R.viewport[0] >= 480) { R.viewport[0] -= m2geo_wide_extra; R.viewport[2] += m2geo_wide_extra; }
         for (int i = 0; i < 4; i++) {
             R.center[i][0] = sext12(R.cb[2 + i] >> 12);
             R.center[i][1] = sext12(R.cb[2 + i]);

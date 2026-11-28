@@ -16,5 +16,9 @@ typedef struct M2Video {
 
 int  m2video_init(int gamma);   /* needs a current GL 4.3 context */
 void m2video_frame(const M2Video *in, int win_w, int win_h);
+/* wide_w: frame width in native pixels (496 = arcade; more = widescreen, extra shown each side);
+ * aspect: shape it is shown at (0 = square pixels); res: internal scale of the 384-line grid
+ * (0 = follow the window size). Call before m2video_init. */
+void m2video_config(int wide_w, float aspect, int res);
 
 #endif

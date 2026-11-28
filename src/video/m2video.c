@@ -23,7 +23,7 @@ static const char *kTileFs =
     "out vec4 oColor;\n"
     "layout(std430, binding = 4) readonly buffer Tiles { uint tw[]; };\n"
     "uniform usampler2D uSheet, uPal, uXlat;\n"
-    "uniform int uHigh, uGamma;\n"
+    "uniform int uHigh, uGamma, uRes, uEx;\n"
     "const uint NONE = 0xffffffffu;\n"
     "uint rd16(int i) { uint w = tw[i >> 1]; return (i & 1) != 0 ? (w >> 16u) : (w & 0xffffu); }\n"
     "uint tilePixel(int L, int sx, int sy, uint tpri, bool opaque)\n"
@@ -49,16 +49,21 @@ static const char *kTileFs =
     "            uint nv = (0u - vscr) & 0x1ffu;\n"
     "            if (((0u - vscr) & 0x200u) == 0u) l ^= 1;\n"
     "            if (uint(y) >= nv) l ^= 1;\n"
-    "        } else {\n"
-    "            if ((hv & 0x200u) == 0u) l ^= 1;\n"
-    "            if (x >= h) l ^= 1;\n"
+    "            return tilePixel(l, (x - h) & 511, (y + vs) & 511, tpri, opaque);\n"
     "        }\n"
-    "        return tilePixel(l, (x - h) & 511, (y + vs) & 511, tpri, opaque);\n"
+    "        /* the two layers side by side make one 1024-wide strip; widescreen reads on past the edges */\n"
+    "        if ((hv & 0x200u) == 0u) l ^= 1;\n"
+    "        int q = (x - h) & 1023;\n"
+    "        if (q < 512) l ^= 1;\n"
+    "        return tilePixel(l, q & 511, (y + vs) & 511, tpri, opaque);\n"
     "    }\n"
     "    int sx;\n"
     "    if ((hscr & 0x8000u) != 0u) sx = int((0u - rd16(0x4000 + 0x200 * L + y)) & 0x1ffu);\n"
     "    else sx = int((0u - hscr) & 0x1ffu);\n"
     "    int sy = int(vscr & 0x1ffu) + y;\n"
+    "    /* a single 512-wide layer has nothing beyond the 496 shown (its last 16 columns are never on\n"
+    "       screen and may hold anything), so widescreen leaves it out past the edges */\n"
+    "    if (x < 0 || x >= 496) return NONE;\n"
     "    uint m = rd16((L >= 2 ? 0x6800 : 0x6000) + y * 4 + (x >> 7));\n"
     "    if ((L & 1) != 0) m = ~m & 0xffffu;\n"
     "    if ((m & (0x8000u >> uint((x & 127) >> 3))) != 0u) return NONE;\n"
@@ -67,11 +72,16 @@ static const char *kTileFs =
     "uint xl(int ch, uint c) { return texelFetch(uXlat, ivec2(0x40, ch * 32 + int((c >> uint(ch * 5)) & 31u)), 0).r & 0xffu; }\n"
     "void main()\n"
     "{\n"
-    "    ivec2 p = ivec2(gl_FragCoord.x, 383.0 - gl_FragCoord.y);\n"
+    "    ivec2 p = ivec2(int(gl_FragCoord.x) / uRes - uEx, 383 - int(gl_FragCoord.y) / uRes);\n"
     "    uint v = 0u;\n"
-    "    if (uHigh == 0) {\n"
-    "        for (int L = 3; L >= 2; --L) { uint r = layerPixel(L, p.x, p.y, 0u, true); if (r != NONE) v = r; }\n"
-    "        for (int L = 1; L >= 0; --L) { uint r = layerPixel(L, p.x, p.y, 0u, false); if (r != NONE) v = r; }\n"
+    "    if (uHigh != 0 && (p.x < 0 || p.x >= 496)) {\n"
+    "        discard;\n"
+    "    } else if (uHigh == 0) {\n"
+    "        bool hit = false;\n"
+    "        for (int L = 3; L >= 2; --L) { uint r = layerPixel(L, p.x, p.y, 0u, true); if (r != NONE) { v = r; hit = true; } }\n"
+    "        for (int L = 1; L >= 0; --L) { uint r = layerPixel(L, p.x, p.y, 0u, false); if (r != NONE) { v = r; hit = true; } }\n"
+    "        /* widescreen sides where no layer carries on (2D art ends at the 4:3 edge): black */\n"
+    "        if (!hit && (p.x < 0 || p.x >= 496)) { oColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
     "    } else {\n"
     "        for (int L = 3; L >= 0; --L) { uint r = layerPixel(L, p.x, p.y, 1u, false); if (r != NONE) v = r; }\n"
     "        if (v == 0u) discard;\n"
@@ -89,7 +99,7 @@ static const char *kPolyVs =
     "layout(location = 0) in vec3 aPos;\n"
     "layout(location = 1) in vec2 aUv;\n"
     "layout(location = 2) in float aPoly;\n"
-    "uniform vec2 uCrtc;\n"
+    "uniform vec2 uCrtc, uWide;   /* frame width, extra width each side (native pixels) */\n"
     "layout(std430, binding = 5) readonly buffer Polys { ivec4 P[]; };\n"
     "out vec2 vUv;\n"
     "flat out int vPoly;\n"
@@ -100,7 +110,7 @@ static const char *kPolyVs =
     "    float z = aPos.z + 1.17549435e-38;\n"
     "    float sx = uCrtc.x + float(c.x) + aPos.x / z;\n"
     "    float sy = (384.0 - float(c.y)) + uCrtc.y - aPos.y / z;\n"
-    "    gl_Position = vec4((sx / 496.0 * 2.0 - 1.0) * aPos.z, (1.0 - sy / 384.0 * 2.0) * aPos.z, 0.0, aPos.z);\n"
+    "    gl_Position = vec4(((sx + uWide.y) / uWide.x * 2.0 - 1.0) * aPos.z, (1.0 - sy / 384.0 * 2.0) * aPos.z, 0.0, aPos.z);\n"
     "    vUv = aUv;\n"
     "    vPoly = i;\n"
     "}\n";
@@ -115,7 +125,7 @@ static const char *kPolyFs =
     "layout(std430, binding = 7) readonly buffer Tex1 { uint T1[]; };\n"
     "layout(std430, binding = 8) readonly buffer Luma { uint LU[]; };\n"
     "uniform usampler2D uPal, uXlat;\n"
-    "uniform int uGamma;\n"
+    "uniform int uGamma, uRes, uEx;\n"
     "uniform int uLog2[128];\n"
     "int texw, texh, texx, texy, wrapx, wrapy, mirx, miry, sheet0, utexminlod, utexx, utexy;\n"
     "uint sheetWord(int s, uint i) { return s == 0 ? T0[i] : T1[i]; }\n"
@@ -170,7 +180,7 @@ static const char *kPolyFs =
     "void main()\n"
     "{\n"
     "    ivec4 h = P[vPoly * 3], vp = P[vPoly * 3 + 2];\n"
-    "    ivec2 px = ivec2(gl_FragCoord.x, 383.0 - gl_FragCoord.y);\n"
+    "    ivec2 px = ivec2(int(gl_FragCoord.x) / uRes - uEx, 383 - int(gl_FragCoord.y) / uRes);\n"
     "    if (px.x < vp.x || px.x > vp.y || px.y < vp.z || px.y > vp.w) discard;\n"
     "    uint th0 = uint(h.x) & 0xffffu, th1 = uint(h.x) >> 16, th2 = uint(h.y) & 0xffffu, th3 = uint(h.y) >> 16;\n"
     "    uint renderer = (th0 >> 13) & 3u;\n"
@@ -211,6 +221,31 @@ static const char *kPolyFs =
     "    oColor = vec4(c / 255.0, 1.0);\n"
     "}\n";
 
+/* HUD: the high-priority tiles, drawn at 496x384 into their own layer, then placed on the frame.
+ * Widescreen moves each HUD element as a whole: uCls holds one class per 8x8 cell of that layer
+ * (1 = pinned to the left edge, 2 = centred, 3 = pinned to the right edge), so a frame pixel shows
+ * the layer pixel that lands on it under its own element's shift. */
+static const char *kHudFs =
+    "#version 430\n"
+    "out vec4 oColor;\n"
+    "uniform sampler2D uHud;\n"
+    "uniform usampler2D uCls;\n"
+    "uniform int uRes, uEx;\n"
+    "bool take(int sx, int y, uint k)\n"
+    "{\n"
+    "    if (sx < 0 || sx >= 496) return false;\n"
+    "    vec4 c = texelFetch(uHud, ivec2(sx, y), 0);\n"
+    "    if (c.a == 0.0 || texelFetch(uCls, ivec2(sx >> 3, y >> 3), 0).r != k) return false;\n"
+    "    oColor = c;\n"
+    "    return true;\n"
+    "}\n"
+    "void main()\n"
+    "{\n"
+    "    int x = int(gl_FragCoord.x) / uRes, y = int(gl_FragCoord.y) / uRes;\n"
+    "    if (take(x - uEx, y, 2u) || take(x, y, 1u) || take(x - 2 * uEx, y, 3u)) return;\n"
+    "    discard;\n"
+    "}\n";
+
 static const int kLog2Table[128] = {
       0,   2,   5,   8,  11,  14,  16,  19,  22,  25,  27,  30,  33,  35,  38,  40,
      43,  46,  48,  51,  53,  56,  58,  61,  63,  65,  68,  70,  73,  75,  77,  80,
@@ -225,7 +260,11 @@ static struct {
     GLuint prog, vao, tiles, sheet, pal, xlat;
     GLint uSheet, uPal, uXlat, uHigh, uGamma;
     GLuint polyProg, polyVao, polyVbo, polyInfo, tex0, tex1, luma, fbo, fboTex;
-    GLint pPal, pXlat, pGamma, pLog2, pCrtc;
+    GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, uRes, uEx;
+    GLuint hudProg, hudFbo, hudTex, clsTex;
+    GLint hHud, hCls, hRes, hEx;
+    int wide_w, ex, res_set, res, fb_w, fb_h; float aspect;   /* frame width (native pixels), extra each side, internal scale */
+    uint8_t *hud_px, cls[48][62], occ[48][62];   /* per 8x8 cell of the HUD layer (rows bottom-up) */
     float *verts; size_t vcap;
     int32_t *info; size_t icap;
     int *order; size_t ocap;
@@ -294,7 +333,17 @@ int m2video_init(int gamma)
 {
     V.prog = link(kVs, kTileFs);
     V.polyProg = link(kPolyVs, kPolyFs);
-    if (!V.prog || !V.polyProg) return 0;
+    V.hudProg = link(kVs, kHudFs);
+    if (!V.prog || !V.polyProg || !V.hudProg) return 0;
+    V.uRes = glGetUniformLocation(V.prog, "uRes");
+    V.uEx = glGetUniformLocation(V.prog, "uEx");
+    V.pWide = glGetUniformLocation(V.polyProg, "uWide");
+    V.pRes = glGetUniformLocation(V.polyProg, "uRes");
+    V.pEx = glGetUniformLocation(V.polyProg, "uEx");
+    V.hHud = glGetUniformLocation(V.hudProg, "uHud");
+    V.hCls = glGetUniformLocation(V.hudProg, "uCls");
+    V.hRes = glGetUniformLocation(V.hudProg, "uRes");
+    V.hEx = glGetUniformLocation(V.hudProg, "uEx");
     V.uSheet = glGetUniformLocation(V.prog, "uSheet");
     V.uPal = glGetUniformLocation(V.prog, "uPal");
     V.uXlat = glGetUniformLocation(V.prog, "uXlat");
@@ -326,15 +375,22 @@ int m2video_init(int gamma)
     V.sheet = utex(GL_R8UI, 1024, 1024);
     V.pal = utex(GL_R16UI, 0x2000, 1);
     V.xlat = utex(GL_R16UI, 256, 96);
-    /* native-resolution frame */
+    V.clsTex = utex(GL_R8UI, 62, 48);
+    /* frame (sized in m2video_frame) and the native-resolution HUD layer */
     glGenTextures(1, &V.fboTex);
-    glBindTexture(GL_TEXTURE_2D, V.fboTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 496, 384, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glGenFramebuffers(1, &V.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, V.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, V.fboTex, 0);
+    glGenTextures(1, &V.hudTex);
+    glBindTexture(GL_TEXTURE_2D, V.hudTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 496, 384, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &V.hudFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, V.hudFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, V.hudTex, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { fprintf(stderr, "video: framebuffer incomplete\n"); return 0; }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    V.hud_px = malloc(496 * 384 * 4);
+    if (!V.wide_w) m2video_config(496, 0, 1);
     V.lin = calloc(1, 1024 * 1024);
     V.last_char = calloc(1, 0x80000);
     V.gamma = gamma;
@@ -374,6 +430,54 @@ static int draw_cmp(const void *a, const void *b)
     return *(const int *)a < *(const int *)b ? -1 : 1;
 }
 
+/* Widescreen: HUD polygons move with the HUD. They are the ones in a small viewport (minimap), those
+ * projected from a centre point away from the middle of the screen (turbo gauge), and those nearer
+ * than the scene ever comes (speedometer needle, z < 1). One drawn over a 2D HUD element moves with
+ * that element (needle with the dial, grip picture with its banner); one on its own goes, like the 2D
+ * elements, to the left or right edge if it lies in that part of the screen. Returns the x shift. */
+static int hud_poly_shift(const M2Poly *p, int crtc_x, int crtc_y)
+{
+    if (V.ex == 0) return 0;
+    float x0, x1, y0, y1;   /* screen pixels, y down */
+    if (p->viewport[2] - p->viewport[0] < 480) {
+        x0 = (float)(p->viewport[0] + crtc_x); x1 = (float)(p->viewport[2] + crtc_x);
+        y0 = (float)(384 - p->viewport[3] + crtc_y); y1 = (float)(384 - p->viewport[1] + crtc_y);
+    } else {
+        int near_all = 1;
+        x0 = y0 = 1e9f; x1 = y1 = -1e9f;
+        for (int k = 0; k < p->n; k++) {
+            float z = p->z[k] > 1e-6f ? p->z[k] : 1e-6f;
+            float x = (float)(crtc_x + p->center[0]) + p->x[k] / z;
+            float y = (float)(384 - p->center[1] + crtc_y) - p->y[k] / z;
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+            if (p->z[k] >= 1.0f) near_all = 0;
+        }
+        int off_centre = p->center[0] + crtc_x < 208 || p->center[0] + crtc_x > 288;
+        if (!near_all && !off_centre) return 0;
+    }
+    /* the 2D HUD under it: the class most of its covered cells have */
+    int votes[4] = { 0 };
+    int cx0 = (int)x0 >> 3, cx1 = (int)x1 >> 3, ry0 = (int)y0 >> 3, ry1 = (int)y1 >> 3;
+    if (cx0 < 0) cx0 = 0;
+    if (cx1 > 61) cx1 = 61;
+    if (ry0 < 0) ry0 = 0;
+    if (ry1 > 47) ry1 = 47;
+    for (int ry = ry0; ry <= ry1; ry++)
+        for (int cx = cx0; cx <= cx1; cx++) {
+            int cy = 47 - ry;
+            if (V.occ[cy][cx]) votes[V.cls[cy][cx] & 3]++;
+        }
+    int best = 0;
+    for (int k = 1; k < 4; k++) if (votes[k] > votes[best]) best = k;
+    if (votes[best] > 0) return best == 1 ? -V.ex : best == 3 ? V.ex : 0;
+    if (x1 <= 208) return -V.ex;
+    if (x0 >= 288) return V.ex;
+    return 0;
+}
+
 static int build_polygons(const M2Video *in)
 {
     const M2Frame *f = in->frame;
@@ -392,11 +496,12 @@ static int build_polygons(const M2Video *in)
         I[1] = p->th[2] | (p->th[3] << 16);
         I[2] = p->luma;
         I[3] = p->texlod;
-        I[4] = p->center[0]; I[5] = p->center[1]; I[6] = 0; I[7] = 0;
+        int shift = hud_poly_shift(p, in->crtc_x, in->crtc_y);
+        I[4] = p->center[0] + shift; I[5] = p->center[1]; I[6] = 0; I[7] = 0;
         /* MAME: rectangle(vp0 + xoffs, vp2 + xoffs, 384 - vp3 + yoffs, 384 - vp1 + yoffs), clipped to the screen */
-        int x0 = p->viewport[0] + in->crtc_x, x1 = p->viewport[2] + in->crtc_x;
+        int x0 = p->viewport[0] + in->crtc_x + shift, x1 = p->viewport[2] + in->crtc_x + shift;
         int y0 = 384 - p->viewport[3] + in->crtc_y, y1 = 384 - p->viewport[1] + in->crtc_y;
-        I[8] = x0 < 0 ? 0 : x0; I[9] = x1 > 495 ? 495 : x1; I[10] = y0 < 0 ? 0 : y0; I[11] = y1 > 383 ? 383 : y1;
+        I[8] = x0 < -V.ex ? -V.ex : x0; I[9] = x1 > 495 + V.ex ? 495 + V.ex : x1; I[10] = y0 < 0 ? 0 : y0; I[11] = y1 > 383 ? 383 : y1;
         for (int t = 1; t + 1 < p->n; t++) {
             int idx[3] = { 0, t, t + 1 };
             for (int j = 0; j < 3; j++) {
@@ -416,8 +521,82 @@ static int build_polygons(const M2Video *in)
     return (int)nv;
 }
 
+void m2video_config(int wide_w, float aspect, int res)
+{
+    V.aspect = aspect > 0 ? aspect : (float)((wide_w < 496 ? 496 : wide_w) / 384.0);
+    if (wide_w < 496) wide_w = 496;
+    V.wide_w = (wide_w + 1) & ~1;
+    V.ex = (V.wide_w - 496) / 2;
+    V.res_set = res;
+    m2geo_wide_extra = V.ex;
+}
+
+/* Widescreen HUD: group the HUD layer's 8x8 cells into elements (cells up to 3 apart join up), then
+ * pin elements lying in the left or right part of the screen to that edge; the rest stay centred. */
+static void classify_hud(void)
+{
+    static int16_t stack[48 * 62][2];
+    memset(V.occ, 0, sizeof V.occ);
+    memset(V.cls, 2, sizeof V.cls);
+    if (V.ex == 0) return;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, V.hudFbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, 496, 384, GL_RGBA, GL_UNSIGNED_BYTE, V.hud_px);
+    for (int y = 0; y < 384; y++)
+        for (int x = 0; x < 496; x++)
+            if (V.hud_px[(y * 496 + x) * 4 + 3]) V.occ[y >> 3][x >> 3] = 1;
+    static uint8_t seen[48][62];
+    memset(seen, 0, sizeof seen);
+    static int16_t members[48 * 62][2];
+    for (int cy = 0; cy < 48; cy++)
+        for (int cx = 0; cx < 62; cx++) {
+            if (!V.occ[cy][cx] || seen[cy][cx]) continue;
+            int sp = 0, nm = 0, x0 = cx, x1 = cx;
+            seen[cy][cx] = 1;
+            stack[sp][0] = (int16_t)cx; stack[sp][1] = (int16_t)cy; sp++;
+            while (sp) {
+                sp--;
+                int px = stack[sp][0], py = stack[sp][1];
+                members[nm][0] = (int16_t)px; members[nm][1] = (int16_t)py; nm++;
+                if (px < x0) x0 = px;
+                if (px > x1) x1 = px;
+                for (int dy = -3; dy <= 3; dy++)
+                    for (int dx = -3; dx <= 3; dx++) {
+                        int nx = px + dx, ny = py + dy;
+                        if (nx < 0 || nx >= 62 || ny < 0 || ny >= 48 || !V.occ[ny][nx] || seen[ny][nx]) continue;
+                        seen[ny][nx] = 1;
+                        stack[sp][0] = (int16_t)nx; stack[sp][1] = (int16_t)ny; sp++;
+                    }
+            }
+            /* element spans pixels x0*8 .. x1*8+7 */
+            uint8_t k = 2;
+            if (x1 * 8 + 8 <= 208) k = 1;
+            else if (x0 * 8 >= 288) k = 3;
+            for (int i = 0; i < nm; i++) V.cls[members[i][1]][members[i][0]] = k;
+        }
+}
+
 void m2video_frame(const M2Video *in, int win_w, int win_h)
 {
+    /* frame size: wide_w x 384 native pixels, times the internal scale (0 = follow the window) */
+    int res = V.res_set;
+    if (res <= 0) {
+        int dh = win_h;
+        if (win_h * V.aspect > win_w) dh = (int)(win_w / V.aspect);
+        res = (dh + 383) / 384;
+    }
+    if (res < 1) res = 1;
+    if (res > 8) res = 8;
+    if (res != V.res || V.fb_w != V.wide_w * res) {
+        V.res = res;
+        V.fb_w = V.wide_w * res;
+        V.fb_h = 384 * res;
+        glBindTexture(GL_TEXTURE_2D, V.fboTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, V.fb_w, V.fb_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glBindFramebuffer(GL_FRAMEBUFFER, V.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, V.fboTex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "video: framebuffer incomplete (%dx%d)\n", V.fb_w, V.fb_h);
+    }
     decode_chars(in->char_ram);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, V.tiles);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 0x10000, in->tile_ram);
@@ -431,8 +610,31 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     glBindTexture(GL_TEXTURE_2D, V.xlat);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 96, GL_RED_INTEGER, GL_UNSIGNED_SHORT, in->colorxlat);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, V.fbo);
+    /* HUD layer first, at native resolution, so its elements can be placed for the frame width */
+    glBindFramebuffer(GL_FRAMEBUFFER, V.hudFbo);
     glViewport(0, 0, 496, 384);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(V.prog);
+    glBindVertexArray(V.vao);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, V.tiles);
+    glUniform1i(V.uSheet, 0);
+    glUniform1i(V.uPal, 1);
+    glUniform1i(V.uXlat, 2);
+    glUniform1i(V.uGamma, V.gamma);
+    glUniform1i(V.uRes, 1);
+    glUniform1i(V.uEx, 0);
+    glUniform1i(V.uHigh, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    classify_hud();
+    glActiveTexture(GL_TEXTURE0 + 3);
+    glBindTexture(GL_TEXTURE_2D, V.clsTex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 62, 48, GL_RED_INTEGER, GL_UNSIGNED_BYTE, V.cls);
+    glActiveTexture(GL_TEXTURE0 + 4);
+    glBindTexture(GL_TEXTURE_2D, V.hudTex);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, V.fbo);
+    glViewport(0, 0, V.fb_w, V.fb_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
 
@@ -444,6 +646,8 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     glUniform1i(V.uPal, 1);
     glUniform1i(V.uXlat, 2);
     glUniform1i(V.uGamma, V.gamma);
+    glUniform1i(V.uRes, V.res);
+    glUniform1i(V.uEx, V.ex);
     glUniform1i(V.uHigh, 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -467,19 +671,32 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
         glUniform1i(V.pGamma, V.gamma);
         glUniform1iv(V.pLog2, 128, kLog2Table);
         glUniform2f(V.pCrtc, (float)in->crtc_x, (float)in->crtc_y);
+        glUniform2f(V.pWide, (float)V.wide_w, (float)V.ex);
+        glUniform1i(V.pRes, V.res);
+        glUniform1i(V.pEx, V.ex);
         glDrawArrays(GL_TRIANGLES, 0, nv);
     }
 
-    /* high-priority tiles */
-    glUseProgram(V.prog);
+    /* high-priority tiles: the HUD layer, element by element */
+    glUseProgram(V.hudProg);
     glBindVertexArray(V.vao);
-    glUniform1i(V.uHigh, 1);
+    glUniform1i(V.hHud, 4);
+    glUniform1i(V.hCls, 3);
+    glUniform1i(V.hRes, V.res);
+    glUniform1i(V.hEx, V.ex);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
-    /* scale to the window */
+    /* scale to the window, keeping the frame's shape (bars fill the rest) */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, win_w, win_h);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    int dw = win_w, dh = (int)(win_w / V.aspect + 0.5f);
+    if (dh > win_h) { dh = win_h; dw = (int)(win_h * V.aspect + 0.5f); }
+    int dx = (win_w - dw) / 2, dy = (win_h - dh) / 2;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, V.fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glViewport(0, 0, win_w, win_h);
-    glBlitFramebuffer(0, 0, 496, 384, 0, 0, win_w, win_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBlitFramebuffer(0, 0, V.fb_w, V.fb_h, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT,
+                      V.fb_h > dh ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }

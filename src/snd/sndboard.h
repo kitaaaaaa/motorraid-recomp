@@ -9,5 +9,6 @@ int  snd_queue_to_snd_space(void);
 int  snd_queue_to_snd_count(void);
 int  snd_recv_byte(void);          /* -1 if none */
 int  snd_recv_pending(void);
+void snd_close_wav(void);         /* finish the M2_WAV recording */
 
 #endif

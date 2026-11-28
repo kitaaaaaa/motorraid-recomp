@@ -52,7 +52,7 @@ void input_update(HWND window)
     int up = 0, down = 0, left = 0, right = 0;
     if (kb) {
         coin = key('5');
-        start = key(VK_RETURN) || key('1');
+        start = (key(VK_RETURN) && !key(VK_MENU)) || key('1');   /* Alt+Enter is fullscreen */
         test = key(VK_F2);
         service = key(VK_F1);
         punch = key('Z') || key('J');

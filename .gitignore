@@ -7,3 +7,5 @@
 !tools/
 !tools/*.py
 !CMakeLists.txt
+!docs/
+!docs/*.md
