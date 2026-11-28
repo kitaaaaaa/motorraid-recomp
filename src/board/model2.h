@@ -22,7 +22,7 @@ typedef struct M2 {
     uint32_t stub_reads[0x10000], stub_writes[0x10000];
     uint32_t coproctl, coprocnt, tgp_bank, tgp_running, tgp_badreg, fifo_starve;
     uint32_t sincos_base, inv_base, isqrt_base, atan_base[4];
-    uint32_t intreq, intena, videocontrol;
+    uint32_t intreq, intena, videocontrol, render_mode;   /* render_mode: MAME render_mode_w bits 0, 2, 14 */
     uint32_t comm_reads, comm_writes, geo_badreg;
     uint32_t tgp_bankw, tgp_bankr, tgp_out, tgp_out_nz, tgp_in, tgp_last_bank;
     uint32_t timervals[4], timerorig[4], timerrun[4];

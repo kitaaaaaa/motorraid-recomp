@@ -3,12 +3,14 @@
  * Devices not yet written (geometrizer, tilemap, palette, I/O, sound) are RAM-backed stubs
  * that count accesses. */
 #include <stdio.h>
+#include <windows.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../cpu/i960.h"
 #include "../tgp/tgp.h"
 #include "model2.h"
 #include "m2io.h"
+#include "../snd/sndboard.h"
 
 #define CPU_HZ 25000000
 #define FRAME_CYCLES (CPU_HZ / 16000000.0 * 656 * 424)   /* 16 MHz pixel clock, 656 x 424 */
@@ -254,10 +256,17 @@ static void timer_write(int i, uint32_t v)
     m2.cpu.next_event = 0;
 }
 
+static void uart_pins(void);
+
 void m2_scheduler(I960 *c)
 {
     int64_t now = c->cycles, next = (int64_t)m2.next_vblank;
     tgp_catch_up();   /* the TGP runs alongside the i960; keep it up to date with what was sent */
+    uart_pins();
+    { extern volatile double snd_main_seconds, snd_seconds; extern int snd_headless; extern int snd_started;
+      snd_main_seconds = (double)c->cycles / CPU_HZ;
+      /* headless test: keep both boards in lockstep so recordings line up with the game */
+      if (snd_started && snd_headless) while (snd_seconds < snd_main_seconds - 0.03) Sleep(0); }
     for (int i = 0; i < 4; i++) {
         if (!m2.timerrun[i]) continue;
         int64_t due = m2.timerstart[i] + (int64_t)m2.timerorig[i];
@@ -335,6 +344,66 @@ static void geo_reg_write(uint32_t address, uint32_t data)
     else if (m2.geo_badreg++ < 10) fprintf(stderr, "geo: write %08x = %08x\n", 0x800000 + address, data);
 }
 
+/* ---------------- sound UART (uPD71051 / i8251), as MAME's i8251_device ----------------
+ * 0x1c80000 data, 0x1c80002 status (read) / mode-command (write); the other side is the sound board. */
+static struct { int next_mode; uint8_t mode, cmd, rx_data; int rx_full, txrdy_pin, rxrdy_pin;
+                int hold_full; uint8_t hold; int64_t shift_until; } U = { 1 };
+/* one character on the line: 10 bits at 31250 baud (mode 0x4e: x16 of the 500 kHz UART clock) */
+#define UART_CHAR_CYCLES (CPU_HZ * 10 / 31250)
+
+/* transmitter, timed on the main board's clock as the 8251 is: a one-byte holding register feeds
+ * the shift register, which needs UART_CHAR_CYCLES per character; finished characters go to the
+ * sound board's input queue. */
+static void uart_tx_step(void)
+{
+    int64_t now = m2.cpu.cycles;
+    if (U.hold_full && now >= U.shift_until) {
+        snd_send_byte(U.hold);
+        U.hold_full = 0;
+        U.shift_until = (U.shift_until > now ? U.shift_until : now) + UART_CHAR_CYCLES;
+    }
+}
+
+static void uart_fetch(void)
+{
+    if (!U.rx_full) { int b = snd_recv_byte(); if (b >= 0) { U.rx_data = (uint8_t)b; U.rx_full = 1; } }
+}
+uint32_t uart_busy_reads, uart_bytes_sent;
+static int uart_txrdy(void) { uart_tx_step(); return !U.hold_full; }
+static uint8_t uart_status(void)
+{
+    uart_fetch();
+    int txr = uart_txrdy();
+    return (uint8_t)((txr ? 1 : 0) | (U.rx_full ? 2 : 0) | ((txr && m2.cpu.cycles >= U.shift_until) ? 4 : 0));
+}
+/* MAME sound_ready_w: on any change of the TxRDY / RxRDY pins, raise irq bit 10 if one is set */
+static void uart_pins(void)
+{
+    uart_fetch();
+    int tx = (U.cmd & 1) && uart_txrdy(), rx = (U.cmd & 4) && U.rx_full;
+    if (tx != U.txrdy_pin || rx != U.rxrdy_pin) {
+        U.txrdy_pin = tx; U.rxrdy_pin = rx;
+        if ((tx || rx) && (m2.intena & 0x400)) { m2.intreq |= 0x400; irq_update(); }
+    }
+}
+static uint8_t uart_read(int reg)
+{
+    if (reg) { uint8_t st = uart_status(); if (!(st & 1)) uart_busy_reads++; return st; }
+    uart_fetch();
+    uint8_t v = U.rx_data;
+    U.rx_full = 0;
+    uart_pins();
+    return v;
+}
+static void uart_write(int reg, uint8_t v)
+{
+    if (!reg) { uart_tx_step(); U.hold = v; U.hold_full = 1; uart_bytes_sent++; uart_tx_step(); uart_pins(); return; }
+    if (U.next_mode) { U.mode = v; U.next_mode = 0; fprintf(stderr, "uart: mode byte %02x\n", v); return; }
+    if (v & 0x40) { U.next_mode = 1; v = 0x40; }
+    U.cmd = v;
+    uart_pins();
+}
+
 /* ---------------- MMIO ---------------- */
 int m2_mmio_burst(I960 *c, uint32_t a)
 {
@@ -347,6 +416,8 @@ uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
 {
     (void)c;
     if (a >= 0x884000 && a < 0x888000) return copro_fifo_read();
+    if (a >= 0x10000000 && a < 0x10200000)   /* MAME render_mode_r */
+        return (((m2.render_mode >> 14) & 1) << 14) | (((m2.render_mode >> 2) & 1) << 2) | (m2.render_mode & 1);
     if (a >= 0x800000 && a < 0x804000) {
         uint32_t ad = a - 0x800000;
         return ad == 0x2008 ? m2.geo_write_start : ad == 0x3008 ? m2.geo_read_start : 0;
@@ -359,10 +430,18 @@ uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
     switch (a) {
     case 0x980000: return m2.coproctl;
     case 0x980004: if (fout_r == fout_w) tgp_catch_up(); return fout_r == fout_w ? 1 : 0;
-    case 0x98000c: return (((uint32_t)m2.frame & 2) << 1) | (m2.videocontrol & 3);
+    case 0x98000c: {   /* MAME videoctl_r: the frame bit follows the render mode (60 Hz: every frame) */
+        uint32_t fn = (m2.render_mode & 4) ? (((uint32_t)m2.frame & 1) << 2) : (((uint32_t)m2.frame & 2) << 1);
+        return fn | (m2.videocontrol & 3);
+    }
     case 0xe80000: return m2.intreq;
     case 0xe80004: return m2.intena;
     case 0xf00000: case 0xf00004: case 0xf00008: case 0xf0000c: return timer_read((a >> 2) & 3);
+    }
+    if (a >= 0x1c80000 && a < 0x1c80004) {   /* UART: data at byte 0, status at byte 2 */
+        uint32_t v = 0;
+        for (int i = 0; i < size; i++) { uint32_t b = a + (uint32_t)i; if (!(b & 1)) v |= (uint32_t)uart_read((int)((b >> 1) & 1)) << (8 * i); }
+        return v;
     }
     if (a >= 0x1c00000 && a < 0x1c00020) {   /* 315-5649: register n at byte (n/2)*4 + (n&1)*2 */
         uint32_t v = 0;
@@ -393,6 +472,7 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
         else tgp_push(v);
         return;
     }
+    if (a >= 0x10000000 && a < 0x10200000) { m2.render_mode = v & 0x4005; return; }
     if (a >= 0x800000 && a < 0x804000) { geo_reg_write(a - 0x800000, v); return; }
     if (a >= 0x804000 && a < 0x808000) { if (m2.geoctl & 0x80000000u) m2.geocnt++; else push_geo(v); return; }
     if (a >= 0x12000000 && a < 0x12800000) {   /* tex0_w / tex1_w: each word write fills one 16-bit half */
@@ -412,10 +492,14 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
     case 0x98000c: m2.videocontrol = v; return;
     case 0x980008: if ((v ^ m2.geoctl) == 0x80000000u && (v & 0x80000000u)) m2.geocnt = 0; m2.geoctl = v; return;
     case 0xe80000: m2.intreq &= v; irq_update(); return;
-    case 0xe80004: m2.intena = v; return;
+    case 0xe80004: m2.intena = v; if ((v & 0x400) && (U.txrdy_pin || U.rxrdy_pin)) { m2.intreq |= 0x400; irq_update(); } return;
     case 0xf00000: case 0xf00004: case 0xf00008: case 0xf0000c: timer_write((a >> 2) & 3, v); return;
     }
     if (a < 0x200000) return;   /* ROM */
+    if (a >= 0x1c80000 && a < 0x1c80004) {
+        for (int i = 0; i < size; i++) { uint32_t b = a + (uint32_t)i; if (!(b & 1)) uart_write((int)((b >> 1) & 1), (uint8_t)(v >> (8 * i))); }
+        return;
+    }
     if (a >= 0x1c00000 && a < 0x1c00020) {
         for (int i = 0; i < size; i++) {
             uint32_t b = a + (uint32_t)i, lane = b & 3;

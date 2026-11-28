@@ -62,8 +62,11 @@ void i960_profile_dump(int top)
     }
 }
 
+uint32_t i960_game_frames;   /* calls of the game's frame-wait routine (0x301d0): one per game frame */
+
 void i960_call(I960 *c, uint32_t target, uint32_t ret)
 {
+    if (target == 0x301d0) i960_game_frames++;
     if (i960_profile) prof_hit(target);
     do_call(c, target, ret, 0, 0);
     i960_run_fn(c);

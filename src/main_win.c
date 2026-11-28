@@ -6,6 +6,8 @@
 #include "board/model2.h"
 #include "video/glload.h"
 #include "video/m2video.h"
+#include "platform/input_win.h"
+#include "snd/sndboard.h"
 
 static HWND hwnd;
 static HDC dc;
@@ -53,6 +55,7 @@ static void on_frame(void)
 {
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    input_update(hwnd);
     RECT r;
     GetClientRect(hwnd, &r);
     /* 3D screen offsets: MAME horizontal_sync_w / vertical_sync_w, from the tile chip's sync registers */
@@ -73,7 +76,13 @@ static void on_frame(void)
         QueryPerformanceCounter(&now);
     }
     if ((m2.frame % 300) == 0) {
-        fprintf(stderr, "frame %llu, %d polygons\n", (unsigned long long)m2.frame, m2.geo_frame.count);
+        extern uint32_t i960_game_frames, uart_busy_reads, uart_bytes_sent;
+        static uint32_t gf0, busy0, sent0;
+        extern volatile long snd_underruns, scsp_midi_overflows;
+        fprintf(stderr, "frame %llu, %d polygons, game frames %u / 300, uart: %u bytes sent, %u busy polls, audio underruns %ld, midi overflows %ld\n",
+                (unsigned long long)m2.frame, m2.geo_frame.count, i960_game_frames - gf0, uart_bytes_sent - sent0, uart_busy_reads - busy0,
+                snd_underruns, scsp_midi_overflows);
+        gf0 = i960_game_frames; busy0 = uart_busy_reads; sent0 = uart_bytes_sent;
         char t[128];
         snprintf(t, sizeof t, "Motor Raid - frame %llu", (unsigned long long)m2.frame);
         SetWindowTextA(hwnd, t);
@@ -91,6 +100,8 @@ int main(int argc, char **argv)
         else roms = argv[i];
     }
     if (scale < 1) scale = 1;
+    /* the window has no console: keep messages (including why the game stopped) in a log */
+    if (!shot_path) { freopen("work/motoraid_log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); }
     WNDCLASSA wc = { CS_OWNDC, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_ARROW), NULL, NULL, "motoraid" };
     RegisterClassA(&wc);
     RECT r = { 0, 0, 496 * scale, 384 * scale };
@@ -101,11 +112,13 @@ int main(int argc, char **argv)
     if (!gl_create_context(hwnd, &dc, &rc)) return 1;
     gl_swap_interval(0);
     if (!m2video_init(gamma)) return 1;
+    input_init();
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&next_tick);
     frame_ticks = (double)freq.QuadPart * 656.0 * 424.0 / 16000000.0;
     CreateDirectoryA("nvram", NULL);
     m2_init(roms, "nvram/motoraid_eeprom.bin");
+    if (!snd_start(roms, 1)) fprintf(stderr, "sound board failed to start; running without sound\n");
     m2.on_frame = on_frame;
     i960_run(&m2.cpu);
     return 0;
