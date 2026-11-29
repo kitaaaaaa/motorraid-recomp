@@ -12,6 +12,7 @@ typedef struct M2Video {
     const uint32_t *texram0, *texram1;   /* 0x80000 words each */
     const uint8_t *lumaram;     /* 0x8000 bytes */
     int crtc_x, crtc_y;         /* MAME m_crtc_xoffset / m_crtc_yoffset */
+    const uint32_t *tile_writer; /* per tile name word: the game routine that wrote it */
 } M2Video;
 
 int  m2video_init(int gamma);   /* needs a current GL 4.3 context */

@@ -10,7 +10,7 @@
 #include "m2geo.h"
 
 typedef struct { float x, y, z; } V3;
-typedef struct { float x, y, z, u, v; } PV;
+typedef struct { float x, y, z, u, v, l; } PV;   /* l: SMOOTH SHADING corner brightness (-1 = flat) */
 typedef struct { V3 n; float d; } Plane;
 
 static inline float u2f(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
@@ -42,7 +42,9 @@ static struct {
 static const M2GeoSources *S;
 static M2Frame *F;
 int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
-int m2geo_shallow_fill;   /* graphics option SHALLOW ROAD: drop a polygon as facing away only when its corners agree */
+int m2geo_shallow_fill;
+int m2geo_smooth_shading;
+static float vlum[4] = { -1, -1, -1, -1 };   /* SMOOTH SHADING: the corners of the polygon being pushed (v0..v3) */   /* graphics option SHALLOW ROAD: drop a polygon as facing away only when its corners agree */
 
 /* ---------------- helpers ---------------- */
 static void xform_point(V3 *p, const float *m)
@@ -101,7 +103,7 @@ static int clip_polygon(const PV *v, int n, PV *out, Plane pl)
         if (curin != nextin && !isnan(curdot) && !isnan(nextdot)) {
             float s = (pl.d - curdot) / (nextdot - curdot);
             PV o = { cur->x + (nxt->x - cur->x) * s, cur->y + (nxt->y - cur->y) * s, cur->z + (nxt->z - cur->z) * s,
-                     cur->u + (nxt->u - cur->u) * s, cur->v + (nxt->v - cur->v) * s };
+                     cur->u + (nxt->u - cur->u) * s, cur->v + (nxt->v - cur->v) * s, cur->l + (nxt->l - cur->l) * s };
             out[count++] = o;
         }
         curdot = nextdot;
@@ -125,6 +127,7 @@ static void process_polygon(int nv, uint32_t attr)
     v[2].x = u2f(cb[11] << 8); v[2].y = u2f(cb[12] << 8); v[2].z = u2f(cb[13] << 8);
     if (nv == 4) { v[3].x = u2f(cb[14] << 8); v[3].y = u2f(cb[15] << 8); v[3].z = u2f(cb[16] << 8); }
     else { cb[14] = cb[11]; cb[15] = cb[12]; cb[16] = cb[13]; }
+    for (int i = 0; i < 4; i++) v[i].l = vlum[i];
 
     float min_z = v[0].z, max_z = v[0].z;
     for (int i = 1; i < nv; i++) { if (v[i].z < min_z) min_z = v[i].z; if (v[i].z > max_z) max_z = v[i].z; }
@@ -171,7 +174,7 @@ static void process_polygon(int nv, uint32_t attr)
             }
             M2Poly *p = &F->polys[F->count++];
             p->n = n;
-            for (int i = 0; i < n; i++) { p->x[i] = a[i].x; p->y[i] = a[i].y; p->z[i] = a[i].z; p->u[i] = a[i].u; p->v[i] = a[i].v; }
+            for (int i = 0; i < n; i++) { p->x[i] = a[i].x; p->y[i] = a[i].y; p->z[i] = a[i].z; p->u[i] = a[i].u; p->v[i] = a[i].v; p->lum[i] = a[i].l; }
             memcpy(p->th, th, sizeof th);
             p->luma = luma;
             p->texlod = texlod;
@@ -287,12 +290,95 @@ static float luminance(uint32_t attr, V3 normal, float dotl, float dotp, int spe
     return lum;
 }
 
+/* SMOOTH SHADING (graphics option, not the hardware: the polygon ROM holds one normal per face, and the
+ * hardware lights each polygon with it, one brightness per polygon). Per object, a first pass collects at
+ * every corner position (model space, exact) the face normals meeting there; a corner's normal is the sum
+ * of those less than 90 degrees from the polygon's own (faces turned away keep a hard edge), lit by the
+ * same formula. Measured on Segal's large models: hundreds of neighbouring faces are 50-90 degrees apart. */
+#define SM_SLOTS 8192
+static struct { uint32_t key[3]; int used; int n; float nrm[12][3]; } sm[SM_SLOTS];
+static int sm_used[SM_SLOTS], sm_nused;
+
+static int sm_find(const V3 *p, int add)
+{
+    uint32_t k[3] = { f2u(p->x), f2u(p->y), f2u(p->z) };
+    uint32_t h = (k[0] * 73856093u ^ k[1] * 19349663u ^ k[2] * 83492791u) & (SM_SLOTS - 1);
+    for (int t = 0; t < SM_SLOTS; t++, h = (h + 1) & (SM_SLOTS - 1)) {
+        if (sm[h].used) { if (!memcmp(sm[h].key, k, sizeof k)) return (int)h; continue; }
+        if (!add || sm_nused >= SM_SLOTS / 2) return -1;
+        memcpy(sm[h].key, k, sizeof k); sm[h].used = 1; sm[h].n = 0; sm_used[sm_nused++] = (int)h;
+        return (int)h;
+    }
+    return -1;
+}
+
+static void sm_add(const V3 *p, V3 n)
+{
+    int h = sm_find(p, 1);
+    if (h >= 0 && sm[h].n < 12) { sm[h].nrm[sm[h].n][0] = n.x; sm[h].nrm[sm[h].n][1] = n.y; sm[h].nrm[sm[h].n][2] = n.z; sm[h].n++; }
+}
+
+/* model-space corner normal for a polygon with face normal f */
+static V3 sm_normal(const V3 *p, V3 f)
+{
+    int h = sm_find(p, 0);
+    V3 r = f;
+    if (h < 0) return r;
+    r.x = r.y = r.z = 0;
+    for (int i = 0; i < sm[h].n; i++) {
+        float d = sm[h].nrm[i][0] * f.x + sm[h].nrm[i][1] * f.y + sm[h].nrm[i][2] * f.z;
+        if (d > 0.0f) { r.x += sm[h].nrm[i][0]; r.y += sm[h].nrm[i][1]; r.z += sm[h].nrm[i][2]; }   /* under 90 degrees */
+    }
+    float l = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z);
+    if (l < 1e-6f) return f;
+    r.x /= l; r.y /= l; r.z /= l;
+    return r;
+}
+
+static void smooth_prepass(const uint32_t *in, uint32_t count, int normals, const uint32_t *end)
+{
+    for (int i = 0; i < sm_nused; i++) sm[sm_used[i]].used = 0;
+    sm_nused = 0;
+    V3 p0 = read_point(&in), p1 = read_point(&in), r0 = p0, r1 = p1, r3 = p1, n = { 0, 0, 1 };
+    for (uint32_t i = 0; i < count && in + 16 <= end; i++) {
+        uint32_t attr = *in++;
+        if (normals) n = read_point(&in);
+        if ((attr & 3) == 0) break;
+        if (!normals) in += 3;
+        V3 p2 = read_point(&in), p3 = p2;
+        if (attr & 1) p3 = read_point(&in); else in += 3;
+        if (!normals) n = cross3(p0, p1, p2);
+        float l = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
+        if (l > 1e-9f && ((attr >> 8) & 3)) {
+            V3 f = { n.x / l, n.y / l, n.z / l };
+            sm_add(&r1, f); sm_add(&r0, f); sm_add(&p2, f);
+            if (attr & 1) sm_add(&p3, f);
+        }
+        r3 = (attr & 1) ? p3 : p2;
+        switch ((attr >> 8) & 3) {
+        case 0: case 2: r0 = p2; r1 = r3; break;
+        case 1: r1 = p2; break;
+        case 3: r0 = r3; break;
+        }
+        if (!normals) {
+            switch ((attr >> 8) & 3) {
+            case 0: case 2: p0 = p2; p1 = p3; break;
+            case 1: p1 = p2; break;
+            case 3: p0 = p3; break;
+            }
+        }
+    }
+}
+
 static void parse_object(const uint32_t *in, uint32_t count, int normals, int specular, const uint32_t *end)
 {
     V3 p0, p1, p2, p3, point, normal;
     point = read_point(&in); xform_point(&point, G.matrix); p0 = point; focus(&point); push_point(point);
     point = read_point(&in); xform_point(&point, G.matrix); p1 = point; focus(&point); push_point(point);
     V3 r0 = p0, r1 = p1, r3 = p1;   /* the rasterizer's vertex slots (process_polygon): first, second, fourth */
+    const uint32_t *obj = in - 6;   /* the object's first point, for SMOOTH SHADING's model-space corners */
+    V3 m0 = { u2f(obj[0]), u2f(obj[1]), u2f(obj[2]) }, m1 = { u2f(obj[3]), u2f(obj[4]), u2f(obj[5]) }, mr0 = m0, mr1 = m1, mr3 = m1;
+    if (m2geo_smooth_shading) smooth_prepass(obj, count, normals, end);
     for (uint32_t i = 0; i < count && in + 16 <= end; i++) {
         uint32_t attr = *in++;
         push(attr & 0x0003ffff);
@@ -303,6 +389,14 @@ static void parse_object(const uint32_t *in, uint32_t count, int normals, int sp
         xform_point(&point, G.matrix);
         p2 = point;
         if (!normals) { normal = cross3(p0, p1, p2); normalize3(&normal); }
+        V3 mn = { 0, 0, 1 };   /* model-space face normal (SMOOTH SHADING) */
+        if (m2geo_smooth_shading) {
+            if (normals) { const uint32_t *q = in - 6; mn = (V3){ u2f(q[0]), u2f(q[1]), u2f(q[2]) }; }
+            else mn = (V3){ 0, 0, 0 };
+        }
+        const uint32_t *mp = in - 3;   /* p2 in model space */
+        V3 mp2 = { u2f(mp[0]), u2f(mp[1]), u2f(mp[2]) }, mp3 = mp2;
+        if (attr & 1) mp3 = (V3){ u2f(in[0]), u2f(in[1]), u2f(in[2]) };
         float dotl = dot3(normal, G.light), dotp = dot3(normal, point);
         int away = dotp < 0;
         /* SHALLOW ROAD: the hardware takes "facing away" from the stored normal alone; seen nearly edge-on, a
@@ -330,6 +424,21 @@ static void parse_object(const uint32_t *in, uint32_t count, int normals, int sp
          * ambient only): a polygon kept by SHALLOW ROAD is lit as the front face it is */
         float side = (dotp < 0 && !away) ? -dotp : dotp;
         int32_t luma = (int32_t)luminance(attr, normal, dotl, side, specular) + (away ? 0x100 : 0);
+        vlum[0] = vlum[1] = vlum[2] = vlum[3] = -1;
+        if (m2geo_smooth_shading) {
+            if (!normals) { V3 c = cross3(mr0, mr1, mp2); float l = sqrtf(dot3(c, c)); if (l > 1e-9f) { mn.x = c.x / l; mn.y = c.y / l; mn.z = c.z / l; } }
+            float ml = sqrtf(dot3(mn, mn));
+            if (ml > 1e-9f) {
+                V3 f = { mn.x / ml, mn.y / ml, mn.z / ml };
+                const V3 *corner[4] = { &mr1, &mr0, &mp2, &mp3 };
+                for (int k = 0; k < 4; k++) {
+                    V3 cn = sm_normal(corner[k], f);
+                    xform_vec(&cn, G.matrix);
+                    normalize3(&cn);
+                    vlum[k] = luminance(attr, cn, dot3(cn, G.light), side, specular);
+                }
+            }
+        }
         float distance = G.coef[attr >> 27] * fabsf(dotp) * G.lod;
         push((uint32_t)luma << 15);
         push(f2u(distance) >> 8);
@@ -342,6 +451,12 @@ static void parse_object(const uint32_t *in, uint32_t count, int normals, int sp
         }
         /* the rasterizer's slots for the next polygon: a triangle copies its third corner into the fourth */
         r3 = (attr & 1) ? p3 : c2;
+        mr3 = (attr & 1) ? mp3 : mp2;
+        switch ((attr >> 8) & 3) {
+        case 0: case 2: mr0 = mp2; mr1 = mr3; break;
+        case 1: mr1 = mp2; break;
+        case 3: mr0 = mr3; break;
+        }
         switch ((attr >> 8) & 3) {
         case 0: case 2: r0 = c2; r1 = r3; break;
         case 1: r1 = c2; break;
@@ -355,6 +470,7 @@ static void parse_object(const uint32_t *in, uint32_t count, int normals, int sp
             }
         }
     }
+    vlum[0] = vlum[1] = vlum[2] = vlum[3] = -1;   /* other polygon sources stay flat */
     push(0);
 }
 

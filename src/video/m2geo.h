@@ -8,6 +8,7 @@ typedef struct M2Poly {
     int n;
     uint16_t th[4];                        /* texture header */
     uint8_t luma;
+    float lum[8];                          /* SMOOTH SHADING: brightness per corner (-1 = flat, the hardware) */
     int32_t texlod;
     int16_t viewport[4], center[2];
     uint16_t zsort;                        /* 4.12 z-sort value */
@@ -30,6 +31,7 @@ typedef struct M2GeoSources {
 } M2GeoSources;
 
 extern int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
+extern int m2geo_smooth_shading;   /* graphics option SMOOTH SHADING (src/video/m2geo.c smooth_prepass) */
 extern int m2geo_shallow_fill;   /* graphics option SHALLOW ROAD (src/video/m2geo.c parse_object) */
 
 /* Runs MAME's geo_parse over the list: render_frame_start, then every command until END. */

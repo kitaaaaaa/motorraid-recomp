@@ -503,6 +503,15 @@ uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
 void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
 {
     (void)c;
+    if ((a >= 0x1000000 && a < 0x1020000) || (a >= 0x1100000 && a < 0x1120000)) {   /* tile RAM (and its mirrors) */
+        uint32_t off = a & 0xffff;
+        memcpy(m2.tile_ram + off, &v, (size_t)size);
+        if (off < 0x8000) {   /* tile names: note the writer (the return address in the current frame) */
+            uint32_t fp = m2.cpu.r[0] & ~0x3fu, w = fp ? rd32(&m2.cpu, fp + 8) : 0;
+            for (uint32_t b = off >> 1; b <= ((off + (uint32_t)size - 1) >> 1) && b < 0x4000; b++) m2.tile_writer[b] = w;
+        }
+        return;
+    }
     if (a >= 0x884000 && a < 0x888000) {
         if (m2.coproctl & 0x80000000u) { if (m2.coprocnt < TGP_PROG_WORDS) m2.tgp.prog[m2.coprocnt] = v; m2.coprocnt++; }
         else tgp_push(v);
@@ -581,6 +590,9 @@ void m2_init(const char *romdir, const char *eeprom_path)
     map_direct(0x1010000, 0x10000, m2.tile_ram, 0x10000, 1);
     map_direct(0x1100000, 0x10000, m2.tile_ram, 0x10000, 1);
     map_direct(0x1110000, 0x10000, m2.tile_ram, 0x10000, 1);
+    /* tile RAM writes go through m2_mmio_write, which records each tile name's writer */
+    m2.tile_writer = calloc(0x4000, sizeof(uint32_t));
+    m2.cpu.wpage[0x100] = m2.cpu.wpage[0x101] = m2.cpu.wpage[0x110] = m2.cpu.wpage[0x111] = NULL;
     map_direct(0x1080000, 0x80000, m2.char_ram, 0x80000, 1);
     map_direct(0x1180000, 0x80000, m2.char_ram, 0x80000, 1);
     /* palette 0x1800000-0x1803fff, colorxlat 0x1810000-0x181bfff (0x181c000 z-clip lands in this page too) */

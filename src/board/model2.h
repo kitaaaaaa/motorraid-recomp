@@ -11,6 +11,7 @@ typedef struct M2 {
     uint8_t *prog, *data, *copro_data, *tgp_tables;
     uint8_t *ram200, *workram, *bufferram, *backup;
     uint8_t *tile_ram, *char_ram, *pal_page, *xlat_page;   /* System 24 tilemap, palette, colour tables */
+    uint32_t *tile_writer;      /* per tile name word (0x4000): return address of the game routine that wrote it */
     uint32_t *polygon_rom;      /* "polygons" 0x2000000 bytes, 32-bit words */
     uint16_t *texture_rom;      /* "textures" 0x1000000 bytes, 16-bit words */
     uint32_t *texram0, *texram1; /* texture RAM sheets, 0x80000 words each (MAME textureram0/1) */

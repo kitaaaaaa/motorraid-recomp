@@ -38,6 +38,21 @@ _MAX_DETAIL = {
     0x22604: ['if (m2_inf_draw) { uint32_t n = rd32(c, c->r[4]); if (n) c->r[20] = n - 1 - n / 2; }'],
     # trackside object rows (0x216CD0 / 0x2169A0) and the generic draw helper (0x4EC20) stop at a polygon
     # budget (5000 / 3500 or 3000 / caller's): never stop.
+    # Segal's spinning cylinder in the round room (models 0x1DF1-0x1DF4, task 0x8520, made by 0x84E0 at world
+    # (-857.0, -387.8, -295.6); identified from a traced frame by its matrices' world position): the task
+    # draws and turns it only while the player's progress [0x577E18] is 18..33. Always.
+    0x8528: ['if (m2_inf_draw) goto L_8534;'],
+    # The other stage objects that test the player's progress before drawing: drawn always. Segal: 0x72E0
+    # (hidden at 6..29), 0x7430 (22..58), 0x82B0 (outside its windows at 0x8220, e.g. 3..13 / 69..81; its
+    # later event test keeps its own window), 0x8720 (outside 17..22); stage 0: 0x91470 (hidden at 57..59).
+    # 0x7F90 starts a one-shot animation when the player enters its window: drawn always, started there.
+    # Not patched: 0x7800 (also needs other game state: an event effect), 0x7E00 and 0x1BCF0 (whole range).
+    0x7378: ['if (m2_inf_draw) goto L_7380;'],
+    0x743C: ['if (m2_inf_draw) goto L_7444;'],
+    0x7FA4: ['if (m2_inf_draw && ((int32_t)c->r[21] < (int32_t)c->r[22] || (int32_t)c->r[21] > (int32_t)c->r[23])) goto L_7fc0;'],
+    0x82D4: ['if (m2_inf_draw) goto L_82e4;'],
+    0x8728: ['if (m2_inf_draw) goto L_8730;'],
+    0x9147C: ['if (m2_inf_draw) goto L_91488;'],
     0x216D74: ['if (m2_inf_draw) goto L_216d78;'],
     0x2169E8: ['if (m2_inf_draw) goto L_2169ec;'],
     0x4EC30: ['if (m2_inf_draw) goto L_4ec3c;'],
