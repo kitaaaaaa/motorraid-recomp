@@ -9,3 +9,5 @@
 !CMakeLists.txt
 !docs/
 !docs/*.md
+!install.bat
+!tools/*.ps1

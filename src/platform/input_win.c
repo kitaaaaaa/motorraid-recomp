@@ -18,18 +18,23 @@ typedef struct {
 typedef struct { DWORD packet; XPad pad; } XState;
 typedef DWORD (WINAPI *XInputGetStateFn)(DWORD, XState *);
 static XInputGetStateFn xget;
+typedef struct { WORD left, right; } XVib;
+typedef DWORD (WINAPI *XInputSetStateFn)(DWORD, XVib *);
+static XInputSetStateFn xset;
+volatile float input_rumble;   /* 0..1, pad rumble (set by the DX build's drive board, src/board/drive.c) */
 
 enum { XB_UP = 0x0001, XB_DOWN = 0x0002, XB_LEFT = 0x0004, XB_RIGHT = 0x0008, XB_START = 0x0010, XB_BACK = 0x0020,
        XB_A = 0x1000, XB_B = 0x2000, XB_X = 0x4000, XB_Y = 0x8000 };
 
 static float throttle, brake, bank;   /* keyboard ramps: 0..1, 0..1, -1..1 */
+volatile int input_bike_locked;       /* the cabinet bike is held centred (DX drive board, src/board/drive.c) */
 
 void input_init(void)
 {
     static const char *dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
     for (int i = 0; i < 3 && !xget; i++) {
         HMODULE m = LoadLibraryA(dlls[i]);
-        if (m) xget = (XInputGetStateFn)GetProcAddress(m, "XInputGetState");
+        if (m) { xget = (XInputGetStateFn)GetProcAddress(m, "XInputGetState"); xset = (XInputSetStateFn)GetProcAddress(m, "XInputSetState"); }
     }
 }
 
@@ -98,9 +103,13 @@ void input_update(HWND window)
     m2_inputs.in1 = in1;
     m2_inputs.analog[0] = (uint8_t)(t * 255.0f + 0.5f);
     m2_inputs.analog[1] = (uint8_t)(b * 255.0f + 0.5f);
-    /* steering damper: the bank follows the stick with a 0.2 s time constant (user's choice), standing in for
-     * the weight of the cabinet's motorcycle */
-    static float damped;
+    /* cabinet bike (user's choices; same model as the Manx TT Deluxe cabinet): a rigid bike on a pivot, inertia 1;
+     * the rider pulls it towards stick * full lean like a spring Kr, up to Kr (full strength); friction 2 * sqrt(Kr),
+     * critically damped (the ~0.2 s feel); the rider's weight tips it outward with 25% of their strength at full
+     * lean; a centring force of half the rider's pull (Motor Raid sends no force feedback, so it is constant: full
+     * stick holds about 80% lean); hard end stops at full lean. input_bike_locked (set by the DX build's drive board,
+     * src/board/drive.c): the motor holds the bike centred at full stiffness and the rider's pull doesn't count */
+    static float blean, bvel;
     static LARGE_INTEGER qpf, last;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -108,8 +117,33 @@ void input_update(HWND window)
     float dt = last.QuadPart ? (float)(now.QuadPart - last.QuadPart) / (float)qpf.QuadPart : 0.0f;
     last = now;
     if (dt > 0.1f) dt = 0.1f;
-    damped += (lean - damped) * (1.0f - expf(-dt / 0.2f));
-    lean = damped;
+#if defined(M2_MANX) && defined(M2_DX)   /* Manx TT DX: the motorised Deluxe bike (src/board/cabinet.c) */
+    { extern float cabinet_step(float stick, float dt), cabinet_rumble(void);
+      blean = cabinet_step(lean, dt); (void)bvel; input_rumble = cabinet_rumble(); }
+#else
+    {
+        const float Kr = 100.0f, C = 20.0f, WEIGHT = 0.25f * Kr, CENTRE = 0.5f * Kr;
+        for (float left = dt; left > 0; left -= 0.001f) {
+            float h = left < 0.001f ? left : 0.001f;
+            float rider = input_bike_locked ? 0.0f : Kr * (lean - blean);
+            if (rider > Kr) rider = Kr;
+            if (rider < -Kr) rider = -Kr;
+            float acc = rider - (input_bike_locked ? Kr : CENTRE) * blean + WEIGHT * blean - C * bvel;
+            bvel += acc * h;
+            blean += bvel * h;
+            if (blean > 1.0f) { blean = 1.0f; if (bvel > 0) bvel = 0; }
+            if (blean < -1.0f) { blean = -1.0f; if (bvel < 0) bvel = 0; }
+        }
+    }
+#endif
+    lean = blean;
+    {   /* pad rumble (force feedback), sent only when it changes */
+        static WORD prev_r;
+        float rv = input_rumble;
+        WORD r = (WORD)((rv < 0 ? 0 : rv > 1 ? 1 : rv) * 65535.0f);
+        if (xset && r != prev_r) for (DWORD i = 0; i < 4; i++) { XVib vib = { r, r }; xset(i, &vib); }
+        prev_r = r;
+    }
     /* bank: 0x80 centre; MAME's PORT_REVERSE makes left the higher value */
     int v = 0x80 - (int)(lean * 127.0f);
     m2_inputs.analog[2] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);

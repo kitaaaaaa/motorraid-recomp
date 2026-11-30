@@ -36,6 +36,25 @@
 #include "snd/music.h"
 #include "ui/menu.h"
 
+/* each game and cabinet builds to its own exe, with its own saved settings */
+#if defined(M2_MANX) && defined(M2_DX)
+#define GAME_NAME "Manx TT Superbike DX"
+#define GAME_TAG "manx_dx"
+#define GAME_ROMS "roms/manxtt"
+#elif defined(M2_MANX)
+#define GAME_NAME "Manx TT Superbike Twin"
+#define GAME_TAG "manx_twin"
+#define GAME_ROMS "roms/manxtt"
+#elif defined(M2_DX)
+#define GAME_NAME "Motor Raid DX"
+#define GAME_TAG "motoraid_dx"
+#define GAME_ROMS "roms"
+#else
+#define GAME_NAME "Motor Raid"
+#define GAME_TAG "motoraid"
+#define GAME_ROMS "roms"
+#endif
+
 static HWND hwnd;
 static HDC dc;
 static LARGE_INTEGER freq, next_tick;
@@ -245,19 +264,25 @@ static void on_frame(void)
                 snd_underruns, scsp_midi_overflows);
         gf0 = i960_game_frames; busy0 = uart_busy_reads; sent0 = uart_bytes_sent;
         char t[128];
-        snprintf(t, sizeof t, "Motor Raid - frame %llu", (unsigned long long)m2.frame);
+        snprintf(t, sizeof t, GAME_NAME " - frame %llu", (unsigned long long)m2.frame);
         SetWindowTextA(hwnd, t);
     }
 }
 
 int main(int argc, char **argv)
 {
-    const char *roms = "roms";
+    const char *roms = GAME_ROMS;
     int gamma = 1, scale = 2, res = 1;
     float aspect = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gamma")) gamma = 0;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
+#if defined(M2_MANX) && defined(M2_DX)
+        else if (!strcmp(argv[i], "--motor") && i + 1 < argc) { extern void cabinet_set_motor(const char *s); cabinet_set_motor(argv[++i]); }
+#endif
+#ifdef M2_DX
+        else if (!strcmp(argv[i], "--m1vol") && i + 1 < argc) { extern void m1_set_volume(int percent); m1_set_volume(atoi(argv[++i])); }
+#endif
         else if (!strcmp(argv[i], "--res") && i + 1 < argc) { i++; res = !strcmp(argv[i], "auto") ? 0 : atoi(argv[i]); if (res < 0) res = 1; }
         else if (!strcmp(argv[i], "--aspect") && i + 1 < argc) {
             float aw = 0, ah = 0;
@@ -270,7 +295,8 @@ int main(int argc, char **argv)
     }
     if (scale < 1) scale = 1;
     /* the window has no console: keep messages (including why the game stopped) in a log */
-    if (!shot_path) { freopen("work/motoraid_log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); }
+    CreateDirectoryA("work", NULL);
+    if (!shot_path) { freopen("work/" GAME_TAG "_log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); }
     WNDCLASSA wc = { CS_OWNDC, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_ARROW), NULL, NULL, "motoraid" };
     RegisterClassA(&wc);
     /* widescreen: the arcade picture fills 4:3, the frame grows sideways to the asked shape */
@@ -283,7 +309,7 @@ int main(int argc, char **argv)
     int ww = aspect > 0 ? (int)(384 * scale * aspect + 0.5f) : 496 * scale;
     RECT r = { 0, 0, ww, 384 * scale };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    hwnd = CreateWindowA("motoraid", "Motor Raid", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
+    hwnd = CreateWindowA("motoraid", GAME_NAME, WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
                          r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     HGLRC rc;
     if (!gl_create_context(hwnd, &dc, &rc)) return 1;
@@ -295,11 +321,26 @@ int main(int argc, char **argv)
     frame_ticks = (double)freq.QuadPart * 656.0 * 424.0 / 16000000.0;
     CreateDirectoryA("nvram", NULL);
     { extern int m2geo_trace_frame; const char *d = getenv("M2_GEOTRACE"); if (d) m2geo_trace_frame = atoi(d); }   /* capture */
-    m2_init(roms, "nvram/motoraid_eeprom.bin");
-    menu_init("nvram/motoraid_port.ini");
+#if defined(M2_MANX) && defined(M2_DX)
+    {   /* first run: MAME's default EEPROM for this set (manxtt_dx_nvran, in the ROM set) sets the cabinet to DX;
+         * without it the game's own defaults are the Twin's */
+        FILE *e = fopen("nvram/" GAME_TAG "_eeprom.bin", "rb");
+        if (e) fclose(e);
+        else {
+            char p[512]; snprintf(p, sizeof p, "%s/manxtt_dx_nvran", roms);
+            FILE *d = fopen(p, "rb"), *o = d ? fopen("nvram/" GAME_TAG "_eeprom.bin", "wb") : NULL;
+            uint8_t b[128]; size_t n = d ? fread(b, 1, sizeof b, d) : 0;
+            if (o) { fwrite(b, 1, n, o); fclose(o); }
+            if (d) fclose(d);
+        }
+    }
+#endif
+    m2_init(roms, "nvram/" GAME_TAG "_eeprom.bin");
+    menu_init("nvram/" GAME_TAG "_port.ini");
     if (max_detail_arg) m2_max_detail = m2_inf_draw = 1;
     if (record_frames) _setmode(_fileno(stdout), _O_BINARY);
     if (!snd_start(roms, !record_frames)) fprintf(stderr, "sound board failed to start; running without sound\n");
+#if !defined(M2_DX) && !defined(M2_MANX)   /* the Junos song patch below is at a Twin program address */
     else if (music_start(roms, !record_frames)) {
         /* Junos (stage 0) starts song 00 from the race-start table (prog 0x26390, one "A0 10 nn" per stage), the same
          * song as the title screen; with the Manx TT music on it starts song 12 (unused by Motor Raid) instead, so
@@ -307,6 +348,7 @@ int main(int argc, char **argv)
         uint32_t junos = 0xa01012;
         memcpy(m2.prog + 0x26390, &junos, 4);
     }
+#endif
     m2.on_frame = on_frame;
     i960_run(&m2.cpu);
     return 0;

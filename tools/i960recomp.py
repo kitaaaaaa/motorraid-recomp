@@ -1,6 +1,8 @@
 """Static recompiler: Motor Raid i960 code -> C.
 
-usage: python tools/i960recomp.py <code.bin> <out_dir> [extra_entries.txt]
+usage: python tools/i960recomp.py <code.bin> <out_dir> [extra_entries.txt] [--plain] [--dx-twin-engine] [--dx-port] [--manx] [--manx-twin] [--manx-feel]
+
+--plain leaves out the Twin port's patches and stage 7 rewrites (for another program, e.g. Motor Raid DX).
 
 Writes out_dir/i960_NN.c (functions) and out_dir/i960_table.c (address -> function for dispatch).
 Semantics follow MAME's i960 core; see src/cpu/i960.h for the runtime model.
@@ -476,8 +478,12 @@ class FuncEmitter:
             o.append('    c->cycles++;')
             for l in body:
                 # stage 7 (see _STAGE7): the stage number, and the racing line table 0x21F440[stage]
-                l = l.replace('rd32(c, 0x517ae0u)', 'm2_stage_rd(c)')
-                l = re.sub(r'rd32\(c, \(0x21f440u \+ \(c->r\[(\d+)\] << 2\)\)\)',
+                if not PLAIN: l = l.replace('rd32(c, 0x517ae0u)', 'm2_stage_rd(c)')
+                if MANX_TWIN:   # --manx-twin: every read of the cabinet byte (Game Assignments; 1 = Twin) sees a Twin
+                    l = l.replace('rd8(c, 0x51405au)', '1u /* cabinet: Twin */')
+                if DX_TWIN_ENGINE and self.entry in DX_ENGINE_FUNCS:   # --dx-twin-engine: these see a Twin cabinet
+                    l = l.replace('rd32(c, 0x518f24u)', '0u /* cabinet flag read as Twin: engine on the main board */')
+                if not PLAIN: l = re.sub(r'rd32\(c, \(0x21f440u \+ \(c->r\[(\d+)\] << 2\)\)\)',
                            r'm2_stage7_path(c, rd32(c, (0x21f440u + (c->r[\1] << 2))))', l)
                 o.append('    ' + l)
             nxt = a + ln
@@ -502,7 +508,96 @@ extern int m2_alt_color;   /* settings menu option BIKE COLOR */
 '''
 
 
+PLAIN = False   # --plain: no Twin-port patches or stage 7 rewrites (another program, e.g. Motor Raid DX)
+# --dx-twin-engine (Motor Raid DX program): its engine-sound functions read the cabinet flag 0x518F24 and, on a Deluxe
+# cabinet, send the engine to the Deluxe (Model 1) sound board ("AD 77/75/76"); on a Twin they send Motor Raid's own
+# engine to the main sound board ("A3 70/75", "A2 70/71/75"). With this option only these functions see a Twin.
+DX_TWIN_ENGINE = False
+MANX_TWIN = False   # --manx-twin (Manx TT): the program runs a Twin cabinet (no drive board, no Deluxe sound board)
+DX_ENGINE_FUNCS = {0x11440, 0x11560, 0x11650, 0x116f0}
+# --dx-port (Motor Raid DX program): the _MAX_DETAIL patches at their DX addresses, found by matching code
+# windows against the Twin program (same instructions; embedded addresses differ: stage 0x517B20, object count table
+# 0x2441C, progress 0x577E58, polygon counter 0x518FC0). The Twin's trackside-row budget tests (0x216D74, 0x2169E8)
+# have no counterpart in DX: its row loops don't test the polygon counter.
+_MAX_DETAIL_DX = {
+    0x216308: ['if (m2_inf_draw && c->r[9]) { uint32_t n = c->r[9]; c->r[10] = 0x7fffffffu; c->r[29] = n / 2; c->r[23] = n - 1 - n / 2; }'],
+    0x201850: ['if (m2_max_detail) goto L_201854;'],
+    0x2032F4: ['if (m2_max_detail) { wr32(c, c->r[12] + 0x350u, 1u); c->r[3] = 0; goto L_2033ec; }'],
+    0x2499C: ['if (m2_inf_draw) { uint32_t n = rd32(c, 0x2441cu + (c->r[16] << 4)); if (n) c->r[20] = n / 2; }'],
+    0x24A1C: ['if (m2_inf_draw) { uint32_t n = rd32(c, c->r[4]); if (n) c->r[20] = n / 2; }'],
+    0x24A40: ['if (m2_inf_draw) { uint32_t n = rd32(c, 0x2441cu + (c->r[23] << 4)); if (n) c->r[20] = n - 1 - n / 2; }'],
+    0x24AC4: ['if (m2_inf_draw) { uint32_t n = rd32(c, c->r[4]); if (n) c->r[20] = n - 1 - n / 2; }'],
+    0x8538: ['if (m2_inf_draw) goto L_8544;'],
+    0x7388: ['if (m2_inf_draw) goto L_7390;'],
+    0x744C: ['if (m2_inf_draw) goto L_7454;'],
+    0x7FB4: ['if (m2_inf_draw && ((int32_t)c->r[21] < (int32_t)c->r[22] || (int32_t)c->r[21] > (int32_t)c->r[23])) goto L_7fd0;'],
+    0x82E4: ['if (m2_inf_draw) goto L_82f4;'],
+    0x8738: ['if (m2_inf_draw) goto L_8740;'],
+    0x9386C: ['if (m2_inf_draw) goto L_93878;'],
+    0x50FA0: ['if (m2_inf_draw) goto L_50fac;'],
+}
+# --manx (Manx TT rev D program, with --plain): the "keep your feet on the pedals" voice and its stop are not called
+# (user's choice; the Deluxe cabinet's pedal sensor is not emulated)
+_MANX = {
+    0x3BDA4: ['c->cycles++; goto L_3bda8;'],
+    0x3BE2C: ['c->cycles++; goto L_3be30;'],
+}
+# --manx-feel (needs Motor Raid: its handling, user's choices): the slide fades with a 0.35 s time constant (60 Hz)
+# instead of dropping to 0 (0x3F650), and the player camera aims along the direction of travel from the last two
+# positions (after 0x37B9C loads the camera heading)
+_MANX_FEEL = {
+    0x3F650: ['c->cycles++; c->r[23] = f2u(u2f(c->r[23]) * 0.95352f); goto L_3f654;'],
+    0x37B9C: ['c->cycles++; c->cycles += 3; c->r[20] = rd32(c, (c->r[31] + 0xb4u));',
+              'if (c->r[12] == 0x578830u) {',
+              '    float dx = u2f(rd32(c, 0x578910u)) - u2f(rd32(c, 0x57891cu)), dz = u2f(rd32(c, 0x578918u)) - u2f(rd32(c, 0x578924u));',
+              '    if (dx * dx + dz * dz > 0.25f) {',
+              '        float h = u2f(rd32(c, 0x578a30u)), t = atan2f(-dx, dz) - h;',
+              '        t = t - 6.2831853f * floorf((t + 3.14159265f) / 6.2831853f);',
+              '        c->r[20] = f2u(h + t);',
+              '    }',
+              '}',
+              'goto L_37ba0;'],
+}
+# The settings-menu options at their DX addresses (same matching; settings RAM is the Twin's + 0x30)
+_PORT_DX = dict(_MAX_DETAIL_DX)
+_PORT_DX.update({
+    0x8D3A0: ['m2_segal_done = 0;'],
+    0x8ECD4: ['if (m2_segal_unlocked && !m2_segal_done) { m2_segal_done = 1; wr32(c, c->r[16] + 0x20u, 10u); }'],
+    0x8D5B4: ['if (m2_segal_unlocked) { int32_t p = c->r[20] == 6u ? 5 : (int32_t)c->r[20]; p = ((int32_t)c->r[23] <= 0 ? p + 1 : p + 5) % 6; c->r[20] = p == 5 ? 6u : (uint32_t)p; goto L_8d5e4; }'],
+    0x3A614: ['if (m2_alt_color) c->r[20] |= 4u;'],
+    0x29B78: ['if (m2_alt_color) c->r[20] |= 4u;'],
+    0x2899C: ['{ uint32_t m = rd8(c, 0x5194f4u); if (m >= 2u && m <= 21u) c->r[20] = m - 1u; }'],
+})
+
+
 def main():
+    global PLAIN, DX_TWIN_ENGINE, MANX_TWIN
+    if '--plain' in sys.argv:
+        sys.argv.remove('--plain')
+        PLAIN = True
+        PATCHES.clear()
+    if '--dx-twin-engine' in sys.argv:
+        sys.argv.remove('--dx-twin-engine')
+        DX_TWIN_ENGINE = True
+    if '--manx' in sys.argv:   # Manx TT: its code ranges and boot entries, its patches
+        sys.argv.remove('--manx')
+        import i960discover
+        i960discover.CODE_RANGES = ((0x400, 0x80000), (0x200000, 0x220000))
+        i960discover.BOOT_ENTRIES = [0x440, 0x740, 0xb70, 0xbc0, 0xc00, 0xd10]
+        PATCHES.update(_MANX)
+    if '--manx-twin' in sys.argv:
+        sys.argv.remove('--manx-twin')
+        MANX_TWIN = True
+    if '--manx-feel' in sys.argv:
+        sys.argv.remove('--manx-feel')
+        PATCHES.update(_MANX_FEEL)
+    if '--dx-port' in sys.argv:   # the Twin port's patches at their Motor Raid DX addresses
+        sys.argv.remove('--dx-port')
+        for a, code in _PORT_DX.items():
+            PATCHES[a] = code
+            if a >= 0x200000:   # the ROM original of the RAM copy, with its own labels
+                PATCHES[a - 0x150000] = [re.sub(r'goto L_([0-9a-f]+)', lambda m: 'goto L_%x' % (int(m.group(1), 16) - 0x150000), l)
+                                         for l in code]
     img = Image(open(sys.argv[1], 'rb').read())
     out_dir = sys.argv[2]
     extra = load_extra(sys.argv[3] if len(sys.argv) > 3 else None)

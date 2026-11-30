@@ -51,12 +51,38 @@ static void load32_word(uint8_t *dst, const char *dir, const char *even, const c
 static void load_roms(const char *dir)
 {
     m2.prog = calloc(1, 0x200000);
+#ifdef M2_MANX   /* Manx TT Superbike DX/Twin, Revision D (MAME manxtt) */
+    load32_word(m2.prog + 0x000000, dir, "epr-18822d.12", "epr-18823d.13", 0x20000);
+    load32_word(m2.prog + 0x040000, dir, "epr-18824d.14", "epr-18825d.15", 0x20000);
+    m2.data = calloc(1, 0x2400000);
+    load32_word(m2.data + 0x000000, dir, "mpr-18751.10", "mpr-18752.11", 0x200000);
+    load32_word(m2.data + 0x400000, dir, "mpr-18749.8", "mpr-18750.9", 0x200000);
+    load32_word(m2.data + 0x800000, dir, "mpr-18747.6", "mpr-18748.7", 0x200000);
+    load32_word(m2.data + 0xc00000, dir, "epr-18862.4", "epr-18863.5", 0x80000);
+    for (int i = 1; i < 4; i++) memcpy(m2.data + 0xc00000 + i * 0x100000, m2.data + 0xc00000, 0x100000);
+    m2.copro_data = calloc(1, 0x800000);
+    load32_word(m2.copro_data, dir, "mpr-18761.28", "mpr-18762.29", 0x200000);
+    m2.polygon_rom = calloc(1, 0x2000000);
+    load32_word((uint8_t *)m2.polygon_rom + 0x000000, dir, "mpr-18753.16", "mpr-18756.20", 0x200000);
+    load32_word((uint8_t *)m2.polygon_rom + 0x400000, dir, "mpr-18754.17", "mpr-18757.21", 0x200000);
+    load32_word((uint8_t *)m2.polygon_rom + 0x800000, dir, "mpr-18755.18", "mpr-18758.22", 0x200000);
+    m2.texture_rom = calloc(1, 0x1000000);
+    load32_word((uint8_t *)m2.texture_rom, dir, "mpr-18760.25", "mpr-18759.24", 0x200000);
+#else
+#ifdef M2_DX   /* Motor Raid DX (MAME motoraiddx): its own program and data ROMs, the rest shared */
+    load32_word(m2.prog, dir, "epr-20213.12", "epr-20214.13", 0x80000);
+#else
     load32_word(m2.prog, dir, "epr-20007.12", "epr-20008.13", 0x80000);
+#endif
     m2.data = calloc(1, 0x2400000);
     load32_word(m2.data + 0x0000000, dir, "mpr-20019.10", "mpr-20020.11", 0x400000);
     load32_word(m2.data + 0x0800000, dir, "mpr-20017.8", "mpr-20018.9", 0x400000);
     load32_word(m2.data + 0x1000000, dir, "mpr-20015.6", "mpr-20016.7", 0x400000);
+#ifdef M2_DX
+    load32_word(m2.data + 0x1800000, dir, "epr-20215.4", "epr-20216.5", 0x80000);
+#else
     load32_word(m2.data + 0x1800000, dir, "epr-20013.4", "epr-20014.5", 0x80000);
+#endif
     for (int i = 1; i < 8; i++) memcpy(m2.data + 0x1800000 + i * 0x100000, m2.data + 0x1800000, 0x100000);
     m2.copro_data = calloc(1, 0x800000);
     load32_word(m2.copro_data, dir, "epr-20011.28", "epr-20012.29", 0x100000);
@@ -66,6 +92,7 @@ static void load_roms(const char *dir)
     load32_word((uint8_t *)m2.polygon_rom + 0x1000000, dir, "mpr-20025.18", "mpr-20028.22", 0x400000);
     m2.texture_rom = calloc(1, 0x1000000);
     load32_word((uint8_t *)m2.texture_rom, dir, "mpr-20022.25", "mpr-20021.24", 0x400000);
+#endif
     m2.tgp_tables = calloc(1, 0x40000);
     load32_word(m2.tgp_tables, dir, "opr-14742a.45", "opr-14743a.46", 0x20000);
 }
@@ -271,7 +298,9 @@ void m2_scheduler(I960 *c)
     uart_pins();
     { extern volatile double snd_main_seconds, snd_seconds; extern int snd_headless; extern int snd_started;
       snd_main_seconds = (double)c->cycles / CPU_HZ;
+#ifndef M2_MANX
       music_time(snd_main_seconds);
+#endif
       /* headless test: keep both boards in lockstep so recordings line up with the game */
       if (snd_started && snd_headless) while (snd_seconds < snd_main_seconds - 0.03) Sleep(0); }
     for (int i = 0; i < 4; i++) {
@@ -397,7 +426,11 @@ static void uart_tx_step(void)
 {
     int64_t now = m2.cpu.cycles;
     if (U.hold_full && now >= U.shift_until) {
+#ifdef M2_MANX
+        snd_send_byte(U.hold);
+#else
         music_byte(U.hold);   /* to Motor Raid's sound board, songs to the music board when that is on */
+#endif
         U.hold_full = 0;
         U.shift_until = (U.shift_until > now ? U.shift_until : now) + UART_CHAR_CYCLES;
     }
@@ -455,6 +488,11 @@ uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
 {
     (void)c;
     if (a >= 0x884000 && a < 0x888000) return copro_fifo_read();
+#ifdef M2_MANX
+    /* Manx TT's other drive board path (0x1C00022, used only when 0x1C00202 echoes 0x4D: not on this I/O board):
+     * MAME model2a_crx_mem maps only 0x1C00000-0x1C0001F */
+    if (a >= 0x1c00020 && a < 0x1c10000) return 0;
+#endif
     if (a >= 0x10000000 && a < 0x10200000)   /* MAME render_mode_r */
         return (((m2.render_mode >> 14) & 1) << 14) | (((m2.render_mode >> 2) & 1) << 2) | (m2.render_mode & 1);
     if (a >= 0x800000 && a < 0x804000) {
@@ -486,7 +524,17 @@ uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
         uint32_t v = 0;
         for (int i = 0; i < size; i++) {
             uint32_t b = a + (uint32_t)i, lane = b & 3;
-            if (lane == 0 || lane == 2) v |= (uint32_t)m2io_read((int)(((b - 0x1c00000) >> 2) * 2 + (lane >> 1))) << (8 * i);
+            if (lane == 0 || lane == 2) {
+                int reg = (int)(((b - 0x1c00000) >> 2) * 2 + (lane >> 1));
+#if defined(M2_MANX) && defined(M2_DX)   /* register 3: the drive board's reply (src/board/cabinet.c) */
+                extern uint8_t cabinet_reply(uint8_t centre_byte);
+                if (reg == 3) { v |= (uint32_t)cabinet_reply(rd8(&m2.cpu, 0x5bba12)) << (8 * i); continue; }
+#elif defined(M2_DX)   /* register 3: the drive board's reply (src/board/drive.c) */
+                extern uint8_t drive_reply(void);
+                if (reg == 3) { v |= (uint32_t)drive_reply() << (8 * i); continue; }
+#endif
+                v |= (uint32_t)m2io_read(reg) << (8 * i);
+            }
         }
         return v;
     }
@@ -546,6 +594,9 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
     case 0xf00000: case 0xf00004: case 0xf00008: case 0xf0000c: timer_write((a >> 2) & 3, v); return;
     }
     if (a < 0x200000) return;   /* ROM */
+#ifdef M2_MANX
+    if (a >= 0x1c00020 && a < 0x1c10000) return;   /* MAME model2a_crx_mem: unmapped */
+#endif
     if (a >= 0x1c80000 && a < 0x1c80004) {
         for (int i = 0; i < size; i++) { uint32_t b = a + (uint32_t)i; if (!(b & 1)) uart_write((int)((b >> 1) & 1), (uint8_t)(v >> (8 * i))); }
         return;
@@ -553,6 +604,16 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
     if (a >= 0x1c00000 && a < 0x1c00020) {
         for (int i = 0; i < size; i++) {
             uint32_t b = a + (uint32_t)i, lane = b & 3;
+#if defined(M2_MANX) && defined(M2_DX)   /* register 4: a drive board command (src/board/cabinet.c) */
+            if ((lane == 0 || lane == 2) && ((b - 0x1c00000) >> 2) * 2 + (lane >> 1) == 4) {
+                extern void cabinet_command(uint8_t raw); cabinet_command((uint8_t)(v >> (8 * i)));
+                { extern volatile int m1_enable; m1_enable = rd8(&m2.cpu, 0x51405a) == 0; }   /* 0 = Deluxe cabinet */
+            }
+#elif defined(M2_DX)   /* register 4: a drive board command (src/board/drive.c) */
+            if ((lane == 0 || lane == 2) && ((b - 0x1c00000) >> 2) * 2 + (lane >> 1) == 4) {
+                extern void drive_command(uint8_t raw); drive_command((uint8_t)(v >> (8 * i)));
+            }
+#endif
             if (lane == 0 || lane == 2) m2io_write((int)(((b - 0x1c00000) >> 2) * 2 + (lane >> 1)), (uint8_t)(v >> (8 * i)));
         }
         return;
@@ -571,7 +632,9 @@ void m2_init(const char *romdir, const char *eeprom_path)
 {
     m2io_init(eeprom_path);
     load_roms(romdir);
+#ifndef M2_MANX
     manx_init(romdir, "work/manx");   /* stage 7 (src/board/manx.c); the captured video state lives in work/manx */
+#endif
     m2.ram200 = calloc(1, 0x40000);
     m2.workram = calloc(1, 0x100000);
     m2.bufferram = calloc(1, 0x20000);

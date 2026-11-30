@@ -25,9 +25,20 @@
 
 /* ---------------- settings ---------------- */
 
+/* Motor Raid DX keeps the same settings at the Twin's addresses + 0x30 (matched against its settings loader and test
+ * menu) and signs its EEPROM 0x96 where the Twin uses 0x92 */
+#ifdef M2_DX
+#define SET_OFS 0x30u
+#define EE_SIG 0x96
+#else
+#define SET_OFS 0u
+#define EE_SIG 0x92
+#endif
 /* record byte k -> the live byte the game reads (copy routine 0x98760) */
-static const uint32_t kLive[16] = { 0x5194b8, 0x5194ba, 0x5194bb, 0x5194bc, 0x5194bd, 0x5194b9, 0x5194be, 0x5194bf,
-                                    0x5194c4, 0x5194c5, 0x5194c7, 0x5194c0, 0x5194c1, 0x5194c2, 0x5194c3, 0x5194c6 };
+static const uint32_t kLive[16] = { 0x5194b8 + SET_OFS, 0x5194ba + SET_OFS, 0x5194bb + SET_OFS, 0x5194bc + SET_OFS,
+                                    0x5194bd + SET_OFS, 0x5194b9 + SET_OFS, 0x5194be + SET_OFS, 0x5194bf + SET_OFS,
+                                    0x5194c4 + SET_OFS, 0x5194c5 + SET_OFS, 0x5194c7 + SET_OFS, 0x5194c0 + SET_OFS,
+                                    0x5194c1 + SET_OFS, 0x5194c2 + SET_OFS, 0x5194c3 + SET_OFS, 0x5194c6 + SET_OFS };
 enum { REC_COIN = 0x00, REC_COUNTRY = 0x06, REC_RACE = 0x08, REC_DIFFICULTY = 0x09, REC_ENEMY = 0x0a, REC_ADVERTISE = 0x0b, REC_ENGINE = 0x0c };
 enum { COIN_DEFAULT = 11, COIN_FREE_PLAY = 26 };   /* coin/credit setting: factory default, FREE PLAY */
 
@@ -48,20 +59,20 @@ static int rec_get(int k) { return *ram(kLive[k]); }
 static void rec_set(int k, int v)
 {
     *ram(kLive[k]) = (uint8_t)v;
-    *ram(0x518ff0u + 0x10 + k) = (uint8_t)v;
-    *ram(0x518ff0u + 0x34 + k) = (uint8_t)v;
-    if (k == REC_RACE) { uint32_t m = (uint32_t)v & 1; memcpy(ram(0x518f00u), &m, 4); }   /* the game's long-race flag (0x13BB0) */
-    if (k == REC_COUNTRY) { uint32_t m = (uint32_t)v; memcpy(ram(0x518ef0u), &m, 4); }   /* the game's region (0x13BB0) */
+    *ram(0x518ff0u + SET_OFS + 0x10 + k) = (uint8_t)v;
+    *ram(0x518ff0u + SET_OFS + 0x34 + k) = (uint8_t)v;
+    if (k == REC_RACE) { uint32_t m = (uint32_t)v & 1; memcpy(ram(0x518f00u + SET_OFS), &m, 4); }   /* the game's long-race flag (0x13BB0) */
+    if (k == REC_COUNTRY) { uint32_t m = (uint32_t)v; memcpy(ram(0x518ef0u + SET_OFS), &m, 4); }   /* the game's region (0x13BB0) */
     uint8_t *e = m2io_eeprom();
-    if (memcmp(e, "S32A", 4) || e[4] != 0x92 || e[5] != 0xbc) return;   /* not written by the game yet */
+    if (memcmp(e, "S32A", 4) || e[4] != EE_SIG || e[5] != 0xbc) return;   /* not written by the game yet */
     e[0x10 + k] = (uint8_t)v;
     e[0x34 + k] = (uint8_t)v;
     uint16_t c0 = ee_crc(e + 0x0a, 34), c1 = ee_crc(e + 0x2e, 34);
     e[0x08] = (uint8_t)c0; e[0x09] = (uint8_t)(c0 >> 8);
     e[0x2c] = (uint8_t)c1; e[0x2d] = (uint8_t)(c1 >> 8);
     /* the RAM image's checksums too, so the game never sees a mismatch */
-    *ram(0x518ff8u) = e[0x08]; *ram(0x518ff9u) = e[0x09];
-    *ram(0x51901cu) = e[0x2c]; *ram(0x51901du) = e[0x2d];
+    *ram(0x518ff8u + SET_OFS) = e[0x08]; *ram(0x518ff9u + SET_OFS) = e[0x09];
+    *ram(0x51901cu + SET_OFS) = e[0x2c]; *ram(0x51901du + SET_OFS) = e[0x2d];
     m2io_eeprom_save();
 }
 
@@ -125,6 +136,10 @@ static const char *kRace[22];
 enum { I_REC, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_SHADING, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
 typedef struct { const char *label, *help; int kind, rec, n; const char **names; } Item;
 static const Item kItems[] = {
+#ifdef M2_MANX   /* Manx TT: the game's own settings are in its test menu; only the renderer's options here */
+    { "GRAPHICS", "Dither, texture filtering, road and shading", I_GRAPHICS, 0, 0, NULL },
+    { "CLOSE", "Back to the game", I_CLOSE, 0, 0, NULL },
+#else
     { "LANGUAGE", "Region (test menu COUNTRY): text now, coin rules at the next start", I_REC, REC_COUNTRY, 5, kCountry },
     { "DIFFICULTY", "How hard the game is (test menu: GAME DIFFICULTY)", I_REC, REC_DIFFICULTY, 5, kDifficulty },
     { "RACE MODE", "Race length: STANDARD, LONG or a set number of laps", I_REC, REC_RACE, 22, kRace },
@@ -137,11 +152,14 @@ static const Item kItems[] = {
     { "GRAPHICS", "Detail, draw distance, dither and texture filtering", I_GRAPHICS, 0, 0, NULL },
     { "RESTORE DEFAULTS", "Factory settings for the game options above (not graphics)", I_DEFAULTS, 0, 0, NULL },
     { "CLOSE", "Back to the game", I_CLOSE, 0, 0, NULL },
+#endif
 };
 enum { NITEMS = sizeof kItems / sizeof kItems[0] };
 static const Item kGfx[] = {
+#ifndef M2_MANX   /* these two are patches in Motor Raid's code (tools/i960recomp.py) */
     { "DETAIL", "MAXIMUM: every racer at full detail (no levels of detail)", I_DETAIL, 0, 2, kDetail },
     { "DRAW DISTANCE", "INFINITE: the whole course and its objects every frame", I_DRAW, 0, 2, kDraw },
+#endif
     { "DITHER", "Translucent polygons: OFF blends, ORIGINAL arcade pixels, SCALED fine", I_DITHER, 0, 3, kDither },
     { "TEXTURE FILTER", "ON: the hardware's bilinear filtering; OFF: sharp texels", I_FILTER, 0, 2, kOnOff },
     { "SHALLOW ROAD", "FILLED: no gaps where the road is seen nearly edge-on (arcade: ORIGINAL)", I_SHALLOW, 0, 2, kShallow },

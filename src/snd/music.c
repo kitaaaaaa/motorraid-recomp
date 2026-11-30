@@ -15,9 +15,15 @@ int music_manx;
 int music_map[MUSIC_SONGS];
 
 /* the Manx TT board (sndboard.c built with snd_manx_names.h) */
+#ifdef NO_MANX   /* built without Manx TT's ROMs (tools/build.py): no second board, Motor Raid's own music */
+static int manx_snd_start(const char *romdir, int with_audio) { (void)romdir; (void)with_audio; return 0; }
+static void manx_snd_send_byte(uint8_t b) { (void)b; }
+static volatile double manx_snd_main_seconds;
+#else
 int  manx_snd_start(const char *romdir, int with_audio);
 void manx_snd_send_byte(uint8_t b);
 extern volatile double manx_snd_main_seconds;
+#endif
 
 static int active;
 static uint8_t msg[3];

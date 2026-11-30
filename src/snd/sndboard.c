@@ -138,6 +138,9 @@ void snd_scheduler(M68K *c)
                 MemoryBarrier();
                 InterlockedExchange(&q_to_snd_r, (q_to_snd_r + 1) & 255);
                 scsp_midi_in(b);
+#if defined(M2_DX) && !defined(SND_MANX)
+                { extern void m1_rx(uint8_t b); m1_rx(b); }   /* Deluxe: the Model 1 sound board hears the same line */
+#endif
                 bytes_in++;
             }
             int o = scsp_midi_out();
@@ -149,6 +152,13 @@ void snd_scheduler(M68K *c)
             }
         }
         scsp_sample(&chunk[chunk_n * 2], &chunk[chunk_n * 2 + 1]);
+#if defined(M2_DX) && !defined(SND_MANX)
+        { extern void m1_mix(int32_t *l, int32_t *r); extern volatile int m1_enable; int32_t ml, mr; m1_mix(&ml, &mr);
+          if (m1_enable) for (int k = 0; k < 2; k++) {
+              int32_t v = chunk[chunk_n * 2 + k] + (k ? mr : ml);
+              chunk[chunk_n * 2 + k] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+          } }
+#endif
         samples_made++;
         snd_seconds = (double)samples_made / 44100.0;
         if (++chunk_n == CHUNK) flush_chunk();
@@ -194,6 +204,14 @@ static DWORD WINAPI snd_thread(LPVOID arg)
 #define SND_PROG "epr-18924a.30"   /* 256 KB; the rest of the 512 KB window stays zero, as in MAME's region */
 #define SND_SAMPLES { "mpr-18763.31", "mpr-18764.32", "mpr-18765.36", "mpr-18766.37" }
 #define SND_WAV_ENV "M2_WAV_MUSIC"
+#elif defined(M2_MANX)
+#define SND_PROG "epr-18924a.30"   /* Manx TT: its own program and samples (rom folder roms/manxtt) */
+#define SND_SAMPLES { "mpr-18763.31", "mpr-18764.32", "mpr-18765.36", "mpr-18766.37" }
+#define SND_WAV_ENV "M2_WAV"
+#elif defined(M2_DX)
+#define SND_PROG "epr-20222.30"   /* Motor Raid DX's sound program; samples shared with the Twin set */
+#define SND_SAMPLES { "mpr-20030.31", "mpr-20031.32", "mpr-20032.36", "mpr-20033.37" }
+#define SND_WAV_ENV "M2_WAV"
 #else
 #define SND_PROG "epr-20029.30"
 #define SND_SAMPLES { "mpr-20030.31", "mpr-20031.32", "mpr-20032.36", "mpr-20033.37" }
@@ -233,6 +251,19 @@ int snd_start(const char *romdir, int with_audio)
     running = 1;
     HANDLE h = CreateThread(NULL, 1 << 20, snd_thread, NULL, 0, NULL);
     if (!h) { fprintf(stderr, "sound: cannot start thread\n"); return 0; }
+#if defined(M2_DX) && !defined(SND_MANX)
+    {   /* the Model 1 board runs Manx TT's Deluxe sound program; Motor Raid DX takes it from roms/manxtt and plays
+         * Motor Raid's own engine loop on it (src/snd/m1board.c) */
+        extern int m1_start(const char *dir, const char *engine_dir);
+#ifdef M2_MANX
+        int ok = m1_start(romdir, NULL);
+#else
+        char mdir[512]; snprintf(mdir, sizeof mdir, "%s/manxtt", romdir);
+        int ok = m1_start(mdir, romdir);
+#endif
+        if (!ok) fprintf(stderr, "Model 1 sound board did not start\n");
+    }
+#endif
     snd_started = 1;
     CloseHandle(h);
     return 1;

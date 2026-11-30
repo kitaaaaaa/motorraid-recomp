@@ -457,6 +457,19 @@ static int draw_cmp(const void *a, const void *b)
  * the game's race HUD routines go to the screen edges; every other tile, and every frame without the radar,
  * is drawn where the game puts it. Routines are identified by the return address in the frame that wrote the
  * tile (traced in a race, 2026-11-28): */
+#if defined(M2_MANX)   /* Manx TT: its HUD is not traced; drawn where the game puts it */
+static const struct { uint32_t writer; uint8_t side; } kRaceHudWriters[] = { { 0xFFFFFFFF, 2 } };
+#define RACE_LABELS 0xFFFFFFFF
+#elif defined(M2_DX)   /* Motor Raid DX: the same routines, found by matching code windows against the Twin program */
+static const struct { uint32_t writer; uint8_t side; } kRaceHudWriters[] = {
+    { 0x03B398, 1 }, { 0x03B774, 1 }, { 0x03B90C, 1 }, { 0x03BAA8, 1 },   /* lap time, lap, stage (cols 0-20) */
+    { 0x0245C0, 1 },                                                      /* radar grid */
+    { 0x218B58, 1 },                                                      /* TURBO */
+    { 0x03BF84, 3 }, { 0x03B8E4, 3 },                                     /* position (cols 47-62) */
+    { 0x0954DC, 3 }, { 0x09561C, 3 }, { 0x095640, 3 },                    /* speedometer */
+};
+#define RACE_LABELS 0x03B848
+#else
 static const struct { uint32_t writer; uint8_t side; } kRaceHudWriters[] = {
     { 0x038EA8, 1 }, { 0x039284, 1 }, { 0x03941C, 1 }, { 0x0395B8, 1 },   /* lap time, lap, stage (cols 0-20) */
     { 0x022100, 1 },                                                      /* radar grid */
@@ -465,6 +478,7 @@ static const struct { uint32_t writer; uint8_t side; } kRaceHudWriters[] = {
     { 0x0930BC, 3 }, { 0x0931FC, 3 }, { 0x093220, 3 },                    /* speedometer */
 };
 #define RACE_LABELS 0x039358   /* the label strip across the top: each label goes with its block below */
+#endif
 static int race_hud;   /* this frame has the radar */
 
 static uint8_t race_writer_side(uint32_t w, int cx)
