@@ -28,10 +28,12 @@
 #include <fcntl.h>
 #include "board/model2.h"
 #include "board/m2io.h"
+#include "board/manx.h"
 #include "video/glload.h"
 #include "video/m2video.h"
 #include "platform/input_win.h"
 #include "snd/sndboard.h"
+#include "snd/music.h"
 #include "ui/menu.h"
 
 static HWND hwnd;
@@ -189,7 +191,8 @@ static void redraw_game(int w, int h)
 {
     int16_t hs = m2.stub[0x104] ? *(int16_t *)m2.stub[0x104] : 0, vs = m2.stub[0x106] ? *(int16_t *)m2.stub[0x106] : 0;
     M2Video in = { m2.tile_ram, m2.char_ram, (const uint16_t *)m2.pal_page, (const uint16_t *)m2.xlat_page,
-                   &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs, m2.tile_writer };
+                   &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs, m2.tile_writer,
+                   manx_texram0, manx_texram1, manx_pal, manx_xlat, manx_luma };
     m2video_frame(&in, w, h);
 }
 
@@ -205,7 +208,8 @@ static void on_frame(void)
     /* 3D screen offsets: MAME horizontal_sync_w / vertical_sync_w, from the tile chip's sync registers */
     int16_t hs = m2.stub[0x104] ? *(int16_t *)m2.stub[0x104] : 0, vs = m2.stub[0x106] ? *(int16_t *)m2.stub[0x106] : 0;
     M2Video in = { m2.tile_ram, m2.char_ram, (const uint16_t *)m2.pal_page, (const uint16_t *)m2.xlat_page,
-                   &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs, m2.tile_writer };
+                   &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs, m2.tile_writer,
+                   manx_texram0, manx_texram1, manx_pal, manx_xlat, manx_luma };
     m2video_frame(&in, r.right - r.left, r.bottom - r.top);
     if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top);
     if (record_frames) {
@@ -296,6 +300,13 @@ int main(int argc, char **argv)
     if (max_detail_arg) m2_max_detail = m2_inf_draw = 1;
     if (record_frames) _setmode(_fileno(stdout), _O_BINARY);
     if (!snd_start(roms, !record_frames)) fprintf(stderr, "sound board failed to start; running without sound\n");
+    else if (music_start(roms, !record_frames)) {
+        /* Junos (stage 0) starts song 00 from the race-start table (prog 0x26390, one "A0 10 nn" per stage), the same
+         * song as the title screen; with the Manx TT music on it starts song 12 (unused by Motor Raid) instead, so
+         * music_map can give Junos its own song */
+        uint32_t junos = 0xa01012;
+        memcpy(m2.prog + 0x26390, &junos, 4);
+    }
     m2.on_frame = on_frame;
     i960_run(&m2.cpu);
     return 0;

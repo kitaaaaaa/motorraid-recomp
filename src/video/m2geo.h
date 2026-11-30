@@ -13,6 +13,7 @@ typedef struct M2Poly {
     int16_t viewport[4], center[2];
     uint16_t zsort;                        /* 4.12 z-sort value */
     uint16_t window;
+    uint8_t bank;                          /* 0 = Motor Raid's video state, 1 = Manx TT's (stage 7, src/board/manx.c) */
 } M2Poly;
 
 typedef struct M2Frame {
@@ -30,6 +31,7 @@ typedef struct M2GeoSources {
     uint32_t master_z_clip;                /* 0x181c000; 0xff = off */
 } M2GeoSources;
 
+#define M2GEO_BANK1_WORD 0x600000u     /* polygon ROM words from here are Manx TT models (bank 1) */
 extern int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
 extern int m2geo_smooth_shading;   /* graphics option SMOOTH SHADING (src/video/m2geo.c smooth_prepass) */
 extern int m2geo_shallow_fill;   /* graphics option SHALLOW ROAD (src/video/m2geo.c parse_object) */

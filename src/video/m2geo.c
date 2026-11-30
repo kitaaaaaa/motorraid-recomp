@@ -112,6 +112,8 @@ static int clip_polygon(const PV *v, int n, PV *out, Plane pl)
     return count;
 }
 
+static uint8_t cur_bank;   /* bank of the object being parsed (M2GEO_BANK1_WORD) */
+
 static uint16_t tex16(uint32_t addr)
 {
     return (addr & 0x800000) ? R.texture_ram[addr & 0xffff] : S->texture_rom[addr & S->texture_rom_mask];
@@ -178,6 +180,7 @@ static void process_polygon(int nv, uint32_t attr)
             memcpy(p->th, th, sizeof th);
             p->luma = luma;
             p->texlod = texlod;
+            p->bank = cur_bank;
             for (int i = 0; i < 4; i++) p->viewport[i] = (int16_t)R.viewport[i];
             p->center[0] = (int16_t)R.center[R.center_sel][0];
             p->center[1] = (int16_t)R.center[R.center_sel][1];
@@ -488,7 +491,9 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
         else if (oba & 0x00800000) { obp = &S->polygon_rom[oba & S->polygon_rom_mask]; obend = S->polygon_rom + S->polygon_rom_mask + 1; }
         else { obp = &G.pram0[oba & 0x7fff]; obend = G.pram0 + 0x8000; }
         if (obc == 0) obc = 0xfffff;
+        cur_bank = (oba & 0x01800000) == 0x00800000 && (oba & 0x7fffff) >= M2GEO_BANK1_WORD;
         parse_object(obp, obc, (G.mode & 2) == 0, (G.mode & 1) != 0, obend);
+        cur_bank = 0;
         break;
     }
     case 0x02: case 0x12: {             /* direct data */

@@ -10,7 +10,9 @@
 #include "../tgp/tgp.h"
 #include "model2.h"
 #include "m2io.h"
+#include "manx.h"
 #include "../snd/sndboard.h"
+#include "../snd/music.h"
 
 #define CPU_HZ 25000000
 #define FRAME_CYCLES (CPU_HZ / 16000000.0 * 656 * 424)   /* 16 MHz pixel clock, 656 x 424 */
@@ -269,6 +271,7 @@ void m2_scheduler(I960 *c)
     uart_pins();
     { extern volatile double snd_main_seconds, snd_seconds; extern int snd_headless; extern int snd_started;
       snd_main_seconds = (double)c->cycles / CPU_HZ;
+      music_time(snd_main_seconds);
       /* headless test: keep both boards in lockstep so recordings line up with the game */
       if (snd_started && snd_headless) while (snd_seconds < snd_main_seconds - 0.03) Sleep(0); }
     for (int i = 0; i < 4; i++) {
@@ -394,7 +397,7 @@ static void uart_tx_step(void)
 {
     int64_t now = m2.cpu.cycles;
     if (U.hold_full && now >= U.shift_until) {
-        snd_send_byte(U.hold);
+        music_byte(U.hold);   /* to Motor Raid's sound board, songs to the music board when that is on */
         U.hold_full = 0;
         U.shift_until = (U.shift_until > now ? U.shift_until : now) + UART_CHAR_CYCLES;
     }
@@ -568,6 +571,7 @@ void m2_init(const char *romdir, const char *eeprom_path)
 {
     m2io_init(eeprom_path);
     load_roms(romdir);
+    manx_init(romdir, "work/manx");   /* stage 7 (src/board/manx.c); the captured video state lives in work/manx */
     m2.ram200 = calloc(1, 0x40000);
     m2.workram = calloc(1, 0x100000);
     m2.bufferram = calloc(1, 0x20000);
@@ -602,6 +606,7 @@ void m2_init(const char *romdir, const char *eeprom_path)
     map_direct(0x1810000, 0x10000, m2.xlat_page, 0x10000, 1);
     map_direct(0x2000000, 0x2000000, m2.data, 0x2000000, 0);
     map_direct(0x6000000, 0x1000000, m2.data + 0x1000000, 0x1000000, 0);
+    if (manx_grid) map_direct(MANX_GRID_ADDR, manx_grid_size, manx_grid, manx_grid_size, 0);   /* stage 7 (manx.c) */
     m2.next_vblank = FRAME_CYCLES;
     c->host = &m2;
     i960_reset(c);

@@ -131,12 +131,15 @@ static const char *kPolyFs =
     "layout(std430, binding = 6) readonly buffer Tex0 { uint T0[]; };\n"
     "layout(std430, binding = 7) readonly buffer Tex1 { uint T1[]; };\n"
     "layout(std430, binding = 8) readonly buffer Luma { uint LU[]; };\n"
-    "uniform usampler2D uPal, uXlat;\n"
+    "layout(std430, binding = 9) readonly buffer Tex2 { uint T2[]; };   /* bank 1 (Manx TT models): its sheets, luma */\n"
+    "layout(std430, binding = 10) readonly buffer Tex3 { uint T3[]; };\n"
+    "layout(std430, binding = 11) readonly buffer Luma1 { uint LU1[]; };\n"
+    "uniform usampler2D uPal, uXlat;   /* row 0 / rows 0-95: Motor Raid; row 1 / rows 96-191: bank 1 */\n"
     "uniform int uGamma, uRes, uEx;\n"
     "uniform int uDither, uFilter;   /* dither 0 off (blend), 1 native pixels, 2 output pixels; filter 0 nearest */\n"
     "uniform int uLog2[128];\n"
-    "int texw, texh, texx, texy, wrapx, wrapy, mirx, miry, sheet0, utexminlod, utexx, utexy;\n"
-    "uint sheetWord(int s, uint i) { return s == 0 ? T0[i] : T1[i]; }\n"
+    "int texw, texh, texx, texy, wrapx, wrapy, mirx, miry, sheet0, utexminlod, utexx, utexy, bank;\n"
+    "uint sheetWord(int s, uint i) { return bank != 0 ? (s == 0 ? T2[i] : T3[i]) : (s == 0 ? T0[i] : T1[i]); }\n"
     "uint texel(uint bx, uint by, uint x, uint y, int s)\n"
     "{\n"
     "    uint x2 = bx + x, y2 = by + y;\n"
@@ -185,10 +188,11 @@ static const char *kPolyFs =
     "    int e = int(iv >> 7) - 127;\n"
     "    return (e << 8) | uLog2[iv & 127u];\n"
     "}\n"
-    "uint xl(int ch, uint c, uint luma) { return texelFetch(uXlat, ivec2(int(luma), ch * 32 + int((c >> uint(ch * 5)) & 31u)), 0).r & 0xffu; }\n"
+    "uint xl(int ch, uint c, uint luma) { return texelFetch(uXlat, ivec2(int(luma), bank * 96 + ch * 32 + int((c >> uint(ch * 5)) & 31u)), 0).r & 0xffu; }\n"
     "void main()\n"
     "{\n"
     "    ivec4 h = P[vPoly * 3], vp = P[vPoly * 3 + 2];\n"
+    "    bank = P[vPoly * 3 + 1].z;\n"
     "    ivec2 px = ivec2(int(gl_FragCoord.x) / uRes - uEx, 383 - int(gl_FragCoord.y) / uRes);\n"
     "    if (px.x < vp.x || px.x > vp.y || px.y < vp.z || px.y > vp.w) discard;\n"
     "    uint th0 = uint(h.x) & 0xffffu, th1 = uint(h.x) >> 16, th2 = uint(h.y) & 0xffffu, th3 = uint(h.y) >> 16;\n"
@@ -198,7 +202,7 @@ static const char *kPolyFs =
     "    if (checker && uDither == 2 && ((int(gl_FragCoord.x) ^ int(gl_FragCoord.y)) & 1) == 0) discard;\n"
     "    uint colorbase = (th3 >> 6) & 0x3ffu;\n"
     "    uint objluma = vLum >= 0.0 ? uint(clamp(vLum + 0.5, 0.0, 255.0)) : (uint(h.z) & 0xffu);\n"
-    "    uint col = texelFetch(uPal, ivec2(int(colorbase) + 0x1000, 0), 0).r;\n"
+    "    uint col = texelFetch(uPal, ivec2(int(colorbase) + 0x1000, bank), 0).r;\n"
     "    uint luma;\n"
     "    if ((renderer & 2u) == 0u) {\n"
     "        if (renderer == 1u) discard;\n"
@@ -223,7 +227,7 @@ static const char *kPolyFs =
     "        else if (utex && mml < 0) t = LERP(t, fetch(tr, -1, u, v), uint(min((-mml) >> utexminlod, 127)));\n"
     "        if (tr) { if (t < 0x00400000u) discard; t &= 0xffu; }\n"
     "        uint lb = ((th1 & 0xffu) << 7) + (t >> 1);\n"
-    "        uint lv = (LU[(lb >> 2) & 0x1fffu] >> ((lb & 3u) * 8u)) & 0xffu;\n"
+    "        uint lv = ((bank != 0 ? LU1[(lb >> 2) & 0x1fffu] : LU[(lb >> 2) & 0x1fffu]) >> ((lb & 3u) * 8u)) & 0xffu;\n"
     "        luma = min((lv * objluma / 256u) & 0xffu, 0x3fu);\n"
     "        col &= 0x7fffu;\n"
     "    }\n"
@@ -270,7 +274,7 @@ static const int kLog2Table[128] = {
 static struct {
     GLuint prog, vao, tiles, sheet, pal, xlat;
     GLint uSheet, uPal, uXlat, uHigh, uGamma;
-    GLuint polyProg, polyVao, polyVbo, polyInfo, tex0, tex1, luma, fbo, fboTex;
+    GLuint polyProg, polyVao, polyVbo, polyInfo, tex0, tex1, luma, tex2, tex3, luma1, fbo, fboTex;
     GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, pDither, pFilter, uRes, uEx;
     int dither, filter;   /* graphics options (m2video_options) */
     GLuint hudProg, hudFbo, hudTex, clsTex;
@@ -373,6 +377,9 @@ int m2video_init(int gamma)
     V.tex0 = ssbo(0x200000);
     V.tex1 = ssbo(0x200000);
     V.luma = ssbo(0x8000);
+    V.tex2 = ssbo(0x200000);
+    V.tex3 = ssbo(0x200000);
+    V.luma1 = ssbo(0x8000);
     glGenBuffers(1, &V.polyInfo);
     glGenVertexArrays(1, &V.polyVao);
     glGenBuffers(1, &V.polyVbo);
@@ -389,8 +396,8 @@ int m2video_init(int gamma)
     glBindVertexArray(0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     V.sheet = utex(GL_R8UI, 1024, 1024);
-    V.pal = utex(GL_R16UI, 0x2000, 1);
-    V.xlat = utex(GL_R16UI, 256, 96);
+    V.pal = utex(GL_R16UI, 0x2000, 2);   /* row 1: bank 1 */
+    V.xlat = utex(GL_R16UI, 256, 192);   /* rows 96-191: bank 1 */
     V.clsTex = utex(GL_R8UI, 62, 48);
     /* frame (sized in m2video_frame) and the native-resolution HUD layer */
     glGenTextures(1, &V.fboTex);
@@ -541,7 +548,7 @@ static int build_polygons(const M2Video *in)
         I[2] = p->luma;
         I[3] = p->texlod;
         int shift = hud_poly_shift(p, in->crtc_x, in->crtc_y);
-        I[4] = p->center[0] + shift; I[5] = p->center[1]; I[6] = 0; I[7] = 0;
+        I[4] = p->center[0] + shift; I[5] = p->center[1]; I[6] = p->bank; I[7] = 0;
         /* MAME: rectangle(vp0 + xoffs, vp2 + xoffs, 384 - vp3 + yoffs, 384 - vp1 + yoffs), clipped to the screen */
         int x0 = p->viewport[0] + in->crtc_x + shift, x1 = p->viewport[2] + in->crtc_x + shift;
         int y0 = 384 - p->viewport[3] + in->crtc_y, y1 = 384 - p->viewport[1] + in->crtc_y;
@@ -654,9 +661,11 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     glActiveTexture(GL_TEXTURE0 + 1);
     glBindTexture(GL_TEXTURE_2D, V.pal);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0x2000, 1, GL_RED_INTEGER, GL_UNSIGNED_SHORT, in->palette);
+    if (in->manx_pal) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 1, 0x2000, 1, GL_RED_INTEGER, GL_UNSIGNED_SHORT, in->manx_pal);
     glActiveTexture(GL_TEXTURE0 + 2);
     glBindTexture(GL_TEXTURE_2D, V.xlat);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 96, GL_RED_INTEGER, GL_UNSIGNED_SHORT, in->colorxlat);
+    if (in->manx_xlat) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 96, 256, 96, GL_RED_INTEGER, GL_UNSIGNED_SHORT, in->manx_xlat);
 
     /* HUD layer first, at native resolution, so its elements can be placed for the frame width */
     glBindFramebuffer(GL_FRAMEBUFFER, V.hudFbo);
@@ -708,12 +717,27 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 0x200000, in->texram1);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, V.luma);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 0x8000, in->lumaram);
+        if (in->manx_texram0) {   /* bank 1 (stage 7): sent again only when the texture state changes */
+            static const void *sent;
+            if (sent != in->manx_texram1) {
+                sent = in->manx_texram1;
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, V.tex2);
+                glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 0x200000, in->manx_texram0);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, V.tex3);
+                glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 0x200000, in->manx_texram1);
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, V.luma1);
+                glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 0x8000, in->manx_luma);
+            }
+        }
         glUseProgram(V.polyProg);
         glBindVertexArray(V.polyVao);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, V.polyInfo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, V.tex0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, V.tex1);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, V.luma);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, V.tex2);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, V.tex3);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 11, V.luma1);
         glUniform1i(V.pPal, 1);
         glUniform1i(V.pXlat, 2);
         glUniform1i(V.pGamma, V.gamma);

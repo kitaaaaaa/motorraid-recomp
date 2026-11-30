@@ -13,6 +13,11 @@ typedef struct M2Video {
     const uint8_t *lumaram;     /* 0x8000 bytes */
     int crtc_x, crtc_y;         /* MAME m_crtc_xoffset / m_crtc_yoffset */
     const uint32_t *tile_writer; /* per tile name word: the game routine that wrote it */
+    /* bank 1 (polygons from Manx TT models, stage 7; NULL = none): Manx TT's texture sheets, palette page,
+     * colour tables and luma, laid out as the fields above */
+    const uint32_t *manx_texram0, *manx_texram1;
+    const uint16_t *manx_pal, *manx_xlat;
+    const uint8_t *manx_luma;
 } M2Video;
 
 int  m2video_init(int gamma);   /* needs a current GL 4.3 context */
