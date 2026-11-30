@@ -1,6 +1,7 @@
 """Export Motor Raid models, decoded from the ROM tables (docs/model-format.md).
 
 usage: python m2export.py <rom image dir> <state dir> <out.glb> (--stage N | --models ID[-ID],...) [--exact DIR]
+       [--model-table HEX --tex-params HEX]   (another game's tables, e.g. Manx TT: BB00 / 4140)
 
 <rom image dir>: prog.bin, poly.bin, tex.bin (and data.bin for --stage) from tools/m2rom.py.
 <state dir>: texram0.bin, texram1.bin, luma.bin, pal.bin, xlat.bin (the board's texture RAM, luma RAM,
@@ -39,15 +40,17 @@ def f32(b, a):
 
 
 class Rom:
-    def __init__(self, d):
+    def __init__(self, d, model_table=MODEL_TABLE, tex_params=TEX_PARAMS):
+        """model_table / tex_params: another Model 2 game's tables (Manx TT: 0xBB00 / 0x4140)."""
         self.prog = open(os.path.join(d, 'prog.bin'), 'rb').read()
         self.poly = open(os.path.join(d, 'poly.bin'), 'rb').read()
         self.tex = open(os.path.join(d, 'tex.bin'), 'rb').read()
         dp = os.path.join(d, 'data.bin')
         self.data = open(dp, 'rb').read() if os.path.exists(dp) else None
+        self.model_table, self.tex_params = model_table, tex_params
 
     def model(self, i):
-        return struct.unpack_from('<4I', self.prog, MODEL_TABLE + 16 * i)
+        return struct.unpack_from('<4I', self.prog, self.model_table + 16 * i)
 
     geotex = None   # the geometrizer's texture RAM (state dump geotex.bin), for addresses with bit 23 set
 
@@ -67,7 +70,7 @@ class Rom:
 
     def light(self, attr):
         """(diffuse, ambient) for a polygon, from the texture-parameter table."""
-        prm = u32(self.prog, TEX_PARAMS + 8 * ((attr >> 18) & 31))
+        prm = u32(self.prog, self.tex_params + 8 * ((attr >> 18) & 31))
         return prm & 0xFF, (prm >> 8) & 0xFF
 
 
@@ -144,8 +147,10 @@ def parse_model(rom, idx, under=None, raw=False, addrs=None):
     tpa, tha, oba, count = rom.model(idx)
     if addrs:   # the texture point / header addresses of the game's actual draw command (op 0x01)
         tpa, tha = addrs
-    if not (oba & 0x800000) or count == 0:
+    if not (oba & 0x800000):
         return []
+    if count == 0:   # MAME geo_object_data: a count of 0 rolls over to the maximum (Manx TT's riders use it)
+        count = 0xFFFFF
     a = (oba & 0x7FFFFF) * 4
     pb = rom.poly
 
@@ -346,8 +351,10 @@ def facing_bright(rom, attr):
 
 
 def wrap_modes(th0):
-    """(s, t) wrap: 'mirror', 'repeat' or 'clamp' (th0 bits 6/7 wrap, 8/9 mirror; mirror wins as in the renderer)."""
-    m = lambda bw, bm: 'mirror' if (th0 >> bm) & 1 else ('repeat' if (th0 >> bw) & 1 else 'clamp')
+    """(s, t) wrap: 'mirror' or 'repeat' (th0 bits 8/9 mirror). The hardware always repeats (the texel index is
+    masked by the texture size, src/video/m2video.c fetch); the wrap bits 6/7 only stop bilinear filtering across
+    the seam, so wrap 0 is not a clamp (Manx TT's road and walls repeat many times with wrap 0)."""
+    m = lambda bw, bm: 'mirror' if (th0 >> bm) & 1 else 'repeat'
     return m(6, 8), m(7, 9)
 
 
@@ -367,7 +374,9 @@ def triangles(verts, normal):
 
 
 def export(rom, state, model_ids, out_path):
-    gl = {'asset': {'version': '2.0', 'generator': 'motoraid m2export.py'}, 'scene': 0, 'scenes': [{'nodes': []}],
+    """model_ids: model numbers, or (model, State, name) for a model drawn with another state (a course whose
+    texture RAM the game changes by section)."""
+    gl ={'asset': {'version': '2.0', 'generator': 'motoraid m2export.py'}, 'scene': 0, 'scenes': [{'nodes': []}],
           'nodes': [], 'meshes': [], 'materials': [], 'textures': [], 'images': [], 'samplers': [],
           'accessors': [], 'bufferViews': [], 'buffers': []}
     blob = bytearray()
@@ -386,11 +395,11 @@ def export(rom, state, model_ids, out_path):
     samplers = {}
     gl_wrap = {'mirror': 33648, 'repeat': 10497, 'clamp': 33071}
 
-    def material(th, attr):
+    def material(th, attr, state):
         th0 = th[0]
         textured = (th0 >> 14) & 1
         bright = facing_bright(rom, attr)
-        key = (th if textured else ('flat', th[3]), bright, (attr >> 17) & 1, (th0 >> 15) & 1)
+        key = (th if textured else ('flat', th[3]), bright, (attr >> 17) & 1, (th0 >> 15) & 1, id(state))
         if key in materials:
             return materials[key]
         m = {'doubleSided': bool((attr >> 17) & 1), 'pbrMetallicRoughness': {'metallicFactor': 0.0, 'roughnessFactor': 1.0}}
@@ -399,7 +408,7 @@ def export(rom, state, model_ids, out_path):
             gl['images'].append({'bufferView': view(png(w, h, rgba)), 'mimeType': 'image/png'})
             sk = tuple(gl_wrap[x] for x in wrap_modes(th0))
             if sk not in samplers:
-                gl['samplers'].append({'magFilter': 9729, 'minFilter': 9987, 'wrapS': sk[0], 'wrapT': sk[1]})
+                gl['samplers'].append({'magFilter': 9728, 'minFilter': 9728, 'wrapS': sk[0], 'wrapT': sk[1]})
                 samplers[sk] = len(gl['samplers']) - 1
             gl['textures'].append({'source': len(gl['images']) - 1, 'sampler': samplers[sk]})
             m['pbrMetallicRoughness']['baseColorTexture'] = {'index': len(gl['textures']) - 1}
@@ -416,13 +425,20 @@ def export(rom, state, model_ids, out_path):
         materials[key] = len(gl['materials']) - 1
         return materials[key]
 
-    for mid in model_ids:
-        polys = parse_model(rom, mid)
+    for item in model_ids:
+        mid, mstate, name, xf, addrs = (item + (None, None))[:5] if isinstance(item, tuple) else (item, state, 'model_%04x' % item, None, None)
+        polys = parse_model(rom, mid, addrs=addrs)
         if not polys:
             continue
+        if xf:   # 12 floats, geometrizer layout (x' = m0 x + m3 y + m6 z + m9): place the model as the game drew it
+            tp = lambda v: (xf[0] * v[0] + xf[3] * v[1] + xf[6] * v[2] + xf[9], xf[1] * v[0] + xf[4] * v[1] + xf[7] * v[2] + xf[10],
+                            xf[2] * v[0] + xf[5] * v[1] + xf[8] * v[2] + xf[11])
+            tn = lambda v: (xf[0] * v[0] + xf[3] * v[1] + xf[6] * v[2], xf[1] * v[0] + xf[4] * v[1] + xf[7] * v[2],
+                            xf[2] * v[0] + xf[5] * v[1] + xf[8] * v[2])
+            polys = [([tp(v) for v in vs], uv, th, attr, tn(n)) for vs, uv, th, attr, n in polys]
         groups = {}
         for verts, uvs, th, attr, normal in polys:
-            mat = material(th, attr)
+            mat = material(th, attr, mstate)
             w, h = 32 << (th[0] & 7), 32 << ((th[0] >> 3) & 7)
             g = groups.setdefault(mat, ([], [], []))
             base = len(g[0])
@@ -445,8 +461,8 @@ def export(rom, state, model_ids, out_path):
             iv = view(struct.pack('<%dI' % len(idx), *idx), 34963)
             gl['accessors'].append({'bufferView': iv, 'componentType': 5125, 'count': len(idx), 'type': 'SCALAR'})
             prims.append({'attributes': {'POSITION': pa, 'TEXCOORD_0': ta}, 'indices': len(gl['accessors']) - 1, 'material': mat})
-        gl['meshes'].append({'name': 'model_%04x' % mid, 'primitives': prims})
-        gl['nodes'].append({'name': 'model_%04x' % mid, 'mesh': len(gl['meshes']) - 1})
+        gl['meshes'].append({'name': name, 'primitives': prims})
+        gl['nodes'].append({'name': name, 'mesh': len(gl['meshes']) - 1})
         gl['scenes'][0]['nodes'].append(len(gl['nodes']) - 1)
     while len(blob) % 4:
         blob.append(0)
@@ -516,7 +532,8 @@ def export_exact(rom, state, model_ids, out_dir):
 
 def main():
     rom_dir, state_dir, out = sys.argv[1:4]
-    rom, state = Rom(rom_dir), State(state_dir)
+    opt = lambda k, d: int(sys.argv[sys.argv.index(k) + 1], 16) if k in sys.argv else d
+    rom, state = Rom(rom_dir, opt('--model-table', MODEL_TABLE), opt('--tex-params', TEX_PARAMS)), State(state_dir)
     if '--stage' in sys.argv:
         ids = rom.stage_models(int(sys.argv[sys.argv.index('--stage') + 1]))
     else:
