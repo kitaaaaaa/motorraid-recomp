@@ -6,6 +6,7 @@
  * Keys ramp the analog values each frame instead of jumping to the ends. */
 #include <windows.h>
 #include <stdint.h>
+#include <math.h>
 #include "input_win.h"
 #include "../board/m2io.h"
 
@@ -75,7 +76,6 @@ void input_update(HWND window)
             XPad *p = &xs.pad;
             float rt = p->rt / 255.0f, lt = p->lt / 255.0f;
             float lx = p->lx / 32767.0f;
-            if (lx > -0.12f && lx < 0.12f) lx = 0;   /* dead zone */
             if (p->buttons & XB_LEFT) lx = -1;
             if (p->buttons & XB_RIGHT) lx = 1;
             if (rt > t) t = rt;
@@ -98,6 +98,18 @@ void input_update(HWND window)
     m2_inputs.in1 = in1;
     m2_inputs.analog[0] = (uint8_t)(t * 255.0f + 0.5f);
     m2_inputs.analog[1] = (uint8_t)(b * 255.0f + 0.5f);
+    /* steering damper: the bank follows the stick with a 0.2 s time constant (user's choice), standing in for
+     * the weight of the cabinet's motorcycle */
+    static float damped;
+    static LARGE_INTEGER qpf, last;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
+    float dt = last.QuadPart ? (float)(now.QuadPart - last.QuadPart) / (float)qpf.QuadPart : 0.0f;
+    last = now;
+    if (dt > 0.1f) dt = 0.1f;
+    damped += (lean - damped) * (1.0f - expf(-dt / 0.2f));
+    lean = damped;
     /* bank: 0x80 centre; MAME's PORT_REVERSE makes left the higher value */
     int v = 0x80 - (int)(lean * 127.0f);
     m2_inputs.analog[2] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
