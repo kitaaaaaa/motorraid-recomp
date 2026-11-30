@@ -188,13 +188,25 @@ static DWORD WINAPI snd_thread(LPVOID arg)
     return 0;
 }
 
+/* This file is built twice: as Motor Raid's sound board, and with SND_MANX (plus snd_manx_names.h, which renames
+ * every global) as a second board running Manx TT's sound program, used for music (src/snd/music.c). */
+#ifdef SND_MANX
+#define SND_PROG "epr-18924a.30"   /* 256 KB; the rest of the 512 KB window stays zero, as in MAME's region */
+#define SND_SAMPLES { "mpr-18763.31", "mpr-18764.32", "mpr-18765.36", "mpr-18766.37" }
+#define SND_WAV_ENV "M2_WAV_MUSIC"
+#else
+#define SND_PROG "epr-20029.30"
+#define SND_SAMPLES { "mpr-20030.31", "mpr-20031.32", "mpr-20032.36", "mpr-20033.37" }
+#define SND_WAV_ENV "M2_WAV"
+#endif
+
 int snd_start(const char *romdir, int with_audio)
 {
     ram = calloc(1, 0x80000);
     prog = calloc(1, 0x80000);
     samples = calloc(1, 0x800000);
-    if (!load_swapped(romdir, "epr-20029.30", prog, 0x80000)) return 0;
-    static const char *sroms[4] = { "mpr-20030.31", "mpr-20031.32", "mpr-20032.36", "mpr-20033.37" };
+    if (!load_swapped(romdir, SND_PROG, prog, 0x80000)) return 0;
+    static const char *sroms[4] = SND_SAMPLES;
     for (int i = 0; i < 4; i++) if (!load_swapped(romdir, sroms[i], samples + i * 0x200000, 0x200000)) return 0;
     memcpy(ram, prog, 16);   /* MAME reset_model2_scsp: the vector table is copied into RAM */
     map(0x000000, 0x80000, ram, 1);
@@ -215,7 +227,7 @@ int snd_start(const char *romdir, int with_audio)
     } else if (with_audio) fprintf(stderr, "sound: SDL audio init failed (%s); running silent\n", SDL_GetError());
     QueryPerformanceFrequency(&qpf);
     QueryPerformanceCounter(&wall0);
-    const char *wp = getenv("M2_WAV");
+    const char *wp = getenv(SND_WAV_ENV);
     if (wp && (wav = fopen(wp, "wb")) != NULL) { static const uint8_t hdr[44] = { 0 }; fwrite(hdr, 1, 44, wav); }
     snd_headless = !stream;
     running = 1;

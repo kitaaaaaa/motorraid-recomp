@@ -19,6 +19,7 @@
 #include "../board/m2io.h"
 #include "../platform/input_win.h"
 #include "../video/m2video.h"
+#include "../snd/music.h"
 #include "../video/m2geo.h"
 
 
@@ -71,9 +72,14 @@ static void port_save(void)
 {
     FILE *f = fopen(port_ini, "w");
     if (!f) return;
+    char map[256];
+    music_format_map(map, sizeof map);
     fprintf(f, "# Motor Raid port options (the arcade settings are in the EEPROM file)\nsegal_unlocked=%d\nalt_color=%d\n"
-            "# graphics\nmax_detail=%d\ninfinite_draw=%d\ndither=%d\ntexture_filter=%d\nshallow_road=%d\nsmooth_shading=%d\n",
-            m2_segal_unlocked, m2_alt_color, m2_max_detail, m2_inf_draw, g_dither, g_filter, m2geo_shallow_fill, m2geo_smooth_shading);
+            "# graphics\nmax_detail=%d\ninfinite_draw=%d\ndither=%d\ntexture_filter=%d\nshallow_road=%d\nsmooth_shading=%d\n"
+            "# music: 1 = Manx TT songs (its sound ROMs in <roms>/manxtt); map: Motor Raid song:Manx TT song, hex (xx = none)\n"
+            "manx_music=%d\nmusic_map=%s\n",
+            m2_segal_unlocked, m2_alt_color, m2_max_detail, m2_inf_draw, g_dither, g_filter, m2geo_shallow_fill, m2geo_smooth_shading,
+            music_manx, map);
     fclose(f);
 }
 
@@ -82,10 +88,12 @@ void menu_init(const char *path)
     port_ini = path;
     FILE *f = fopen(path, "r");
     if (!f) { m2video_options(g_dither, g_filter); return; }
-    char line[128];
+    char line[512];
     int v;
     while (fgets(line, sizeof line, f))
-        if (sscanf(line, "segal_unlocked=%d", &v) == 1) m2_segal_unlocked = v != 0;
+        if (!strncmp(line, "music_map=", 10)) music_parse_map(line + 10);
+        else if (sscanf(line, "manx_music=%d", &v) == 1) music_manx = v != 0;
+        else if (sscanf(line, "segal_unlocked=%d", &v) == 1) m2_segal_unlocked = v != 0;
         else if (sscanf(line, "alt_color=%d", &v) == 1) m2_alt_color = v != 0;
         else if (sscanf(line, "max_detail=%d", &v) == 1) m2_max_detail = v != 0;
         else if (sscanf(line, "infinite_draw=%d", &v) == 1) m2_inf_draw = v != 0;
