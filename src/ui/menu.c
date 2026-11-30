@@ -76,6 +76,64 @@ static void rec_set(int k, int v)
     m2io_eeprom_save();
 }
 
+#ifdef M2_MANX
+/* Manx TT (rev D): the test menu's GAME ASSIGNMENTS are live bytes at 0x514058..0x51406A (its screen 0x70F30 copies
+ * them, 0x713BC stores them back with the mirror copies below). The 93C46 EEPROM holds RAM 0x514050..0x514087 byte
+ * for byte: 0x2E80 counts the save at 0x514054 and puts at 0x514050 the CRC (0x6B9B0: CCITT 0x1021, start 0xFFFF,
+ * inverted) of the 54 bytes from 0x514052; checked against MAME's default file. The coin block is 0x514074..:
+ * 0x51407E the COIN/CREDIT SETTING (26 = FREE PLAY, factory 0), with the values the coin screen derives from it. */
+enum { MX_ADV, MX_COUNTRY, MX_COLOR, MX_RACE, MX_LAX_LAPS, MX_LAX_DIFF, MX_LAX_REV, MX_TT_LAPS, MX_TT_DIFF, MX_TT_REV, MX_START };
+static const uint32_t kMxLive[] = { 0x514058, 0x514059, 0x51405c, 0x51405d, 0x514066, 0x51405e, 0x514062, 0x514067, 0x51405f,
+                                    0x514063, 0x51406a };
+
+static uint16_t mx_crc(const uint8_t *p, int n)
+{
+    uint32_t c = 0xffff;
+    for (int i = 0; i < n; i++) {
+        c ^= (uint32_t)p[i] << 8;
+        for (int b = 0; b < 8; b++) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xffff : (c << 1) & 0xffff;
+    }
+    return (uint16_t)~c;
+}
+
+static int mx_get(int k) { return *ram(kMxLive[k]); }
+
+static void mx_store(void)   /* the test menu's mirror copies (0x71490), the CRC and the EEPROM file */
+{
+    *ram(0x514068) = *ram(0x514066);
+    *ram(0x514060) = *ram(0x51405e);
+    *ram(0x514069) = *ram(0x514067);
+    *ram(0x514061) = *ram(0x51405f);
+    *ram(0x514064) = *ram(0x514063);   /* the game's own save writes both revise modes here, TT last */
+    uint16_t c = mx_crc(ram(0x514052), 54);
+    *ram(0x514050) = (uint8_t)c; *ram(0x514051) = (uint8_t)(c >> 8);
+    uint8_t *e = m2io_eeprom();
+    if (e[2] != 0x38 || e[3] != 0) return;   /* not written by the game yet */
+    memcpy(e, ram(0x514050), 56);
+    m2io_eeprom_save();
+}
+
+static void mx_set(int k, int v) { *ram(kMxLive[k]) = (uint8_t)v; mx_store(); }
+
+static int mx_coin_get(void) { return *ram(0x51407e) | *ram(0x51407f) << 8; }
+
+static void mx_coin_set(int s)   /* as the coin screen (0x75D28..0x75E0C, flags 0x74D68) */
+{
+    uint16_t ch0 = (uint16_t)rd32(&m2.cpu, 0x74860u + 4u * s), ch1 = (uint16_t)rd32(&m2.cpu, 0x748ccu + 4u * s);
+    uint16_t cr = (uint16_t)rd32(&m2.cpu, 0x74940u + 4u * s), cn = (uint16_t)rd32(&m2.cpu, 0x749b0u + 4u * s);
+    uint8_t f = *ram(0x514074);
+    f = ch0 == ch1 ? f | 2 : f & ~2;
+    f = s == 26 ? f | 8 : f & ~8;
+    *ram(0x514074) = f;
+    *ram(0x51407a) = (uint8_t)cr; *ram(0x51407b) = (uint8_t)(cr >> 8);
+    *ram(0x51407c) = (uint8_t)cn; *ram(0x51407d) = (uint8_t)(cn >> 8);
+    *ram(0x51407e) = (uint8_t)s; *ram(0x51407f) = (uint8_t)(s >> 8);
+    *ram(0x514080) = (uint8_t)ch0; *ram(0x514081) = (uint8_t)(ch0 >> 8);
+    *ram(0x514082) = (uint8_t)ch1; *ram(0x514083) = (uint8_t)(ch1 >> 8);
+    mx_store();
+}
+#endif
+
 static const char *port_ini;
 static int g_dither = 1, g_filter = 1;   /* graphics: dither 0 off, 1 original, 2 scaled; texture filter 0 off, 1 on */
 
@@ -130,14 +188,36 @@ static const char *kDraw[] = { "ORIGINAL", "INFINITE" };
 static const char *kDither[] = { "OFF", "ORIGINAL", "SCALED" };
 static const char *kShallow[] = { "ORIGINAL", "FILLED" };
 static const char *kShading[] = { "FLAT", "SMOOTH" };
+#ifdef M2_MANX   /* the test menu's value names (0x70280..) */
+static const char *kMxCountry[] = { "JAPAN", "USA", "EXPORT" };
+static const char *kMxRace[] = { "RACE", "T.T." };
+static const char *kMxLaps[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
+static const char *kMxDiff[] = { "EASY", "NORMAL", "HARD", "HARDEST" };
+static const char *kMxRevise[] = { "NOT REVISE", "1 / 3", "2 / 3", "3 / 3" };
+static const char *kMxColor[] = { "RED (No.1)", "BLUE (No.2)", "YELLOW (No.3)", "GREEN (No.4)", "GREEN (No.5)", "YELLOW (No.6)",
+                                  "BLUE (No.7)", "RED (No.8)" };
+#endif
 static char kRaceText[22][12];
 static const char *kRace[22];
 
-enum { I_REC, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_SHADING, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
+enum { I_REC, I_MX, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_SHADING, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
 typedef struct { const char *label, *help; int kind, rec, n; const char **names; } Item;
 static const Item kItems[] = {
-#ifdef M2_MANX   /* Manx TT: the game's own settings are in its test menu; only the renderer's options here */
-    { "GRAPHICS", "Dither, texture filtering, road and shading", I_GRAPHICS, 0, 0, NULL },
+#ifdef M2_MANX   /* Manx TT: its test menu's GAME ASSIGNMENTS (not cabinet or link type: the build sets the cabinet) */
+    { "COUNTRY", "Test menu: COUNTRY", I_MX, MX_COUNTRY, 3, kMxCountry },
+    { "RACE MODE", "Test menu: RACE MODE", I_MX, MX_RACE, 2, kMxRace },
+    { "LAXEY LAPS", "Test menu: LAXEY NUMBER OF LAP", I_MX, MX_LAX_LAPS, 10, kMxLaps },
+    { "LAXEY DIFFICULTY", "Test menu: GAME DIFFICULTY (Laxey)", I_MX, MX_LAX_DIFF, 4, kMxDiff },
+    { "LAXEY REVISE MODE", "Test menu: REVISE MODE (Laxey)", I_MX, MX_LAX_REV, 4, kMxRevise },
+    { "TT LAPS", "Test menu: TT NUMBER OF LAP", I_MX, MX_TT_LAPS, 10, kMxLaps },
+    { "TT DIFFICULTY", "Test menu: GAME DIFFICULTY (TT)", I_MX, MX_TT_DIFF, 4, kMxDiff },
+    { "TT REVISE MODE", "Test menu: REVISE MODE (TT)", I_MX, MX_TT_REV, 4, kMxRevise },
+    { "ADVERTISE SOUND", "Sound during the attract mode", I_MX, MX_ADV, 2, kOnOff },
+    { "BIKE COLOR", "Test menu: BIKE COLOR (No.)", I_MX, MX_COLOR, 8, kMxColor },
+    { "START SWITCH OP.", "Test menu: START SWITCH OP. (an item the arcade's test menu hides)", I_MX, MX_START, 2, kOnOff },
+    { "FREE PLAY", "Start without coins", I_FREEPLAY, 0, 2, kOnOff },
+    { "GRAPHICS", "Detail, draw distance, dither and texture filtering", I_GRAPHICS, 0, 0, NULL },
+    { "RESTORE DEFAULTS", "Factory settings for the game options above (not graphics)", I_DEFAULTS, 0, 0, NULL },
     { "CLOSE", "Back to the game", I_CLOSE, 0, 0, NULL },
 #else
     { "LANGUAGE", "Region (test menu COUNTRY): text now, coin rules at the next start", I_REC, REC_COUNTRY, 5, kCountry },
@@ -156,10 +236,8 @@ static const Item kItems[] = {
 };
 enum { NITEMS = sizeof kItems / sizeof kItems[0] };
 static const Item kGfx[] = {
-#ifndef M2_MANX   /* these two are patches in Motor Raid's code (tools/i960recomp.py) */
     { "DETAIL", "MAXIMUM: every racer at full detail (no levels of detail)", I_DETAIL, 0, 2, kDetail },
     { "DRAW DISTANCE", "INFINITE: the whole course and its objects every frame", I_DRAW, 0, 2, kDraw },
-#endif
     { "DITHER", "Translucent polygons: OFF blends, ORIGINAL arcade pixels, SCALED fine", I_DITHER, 0, 3, kDither },
     { "TEXTURE FILTER", "ON: the hardware's bilinear filtering; OFF: sharp texels", I_FILTER, 0, 2, kOnOff },
     { "SHALLOW ROAD", "FILLED: no gaps where the road is seen nearly edge-on (arcade: ORIGINAL)", I_SHALLOW, 0, 2, kShallow },
@@ -172,7 +250,12 @@ static int item_get(const Item *it)
 {
     switch (it->kind) {
     case I_REC: { int v = rec_get(it->rec); return v < it->n ? v : it->n - 1; }
+#ifdef M2_MANX
+    case I_MX: { int v = mx_get(it->rec); return v < it->n ? v : it->n - 1; }
+    case I_FREEPLAY: return mx_coin_get() == 26;
+#else
     case I_FREEPLAY: return rec_get(REC_COIN) == COIN_FREE_PLAY;
+#endif
     case I_SEGAL: return m2_segal_unlocked;
     case I_COLOR: return m2_alt_color;
     case I_DETAIL: return m2_max_detail;
@@ -189,7 +272,12 @@ static void item_set(const Item *it, int v)
 {
     switch (it->kind) {
     case I_REC: rec_set(it->rec, v); break;
+#ifdef M2_MANX
+    case I_MX: mx_set(it->rec, v); break;
+    case I_FREEPLAY: mx_coin_set(v ? 26 : 0); break;
+#else
     case I_FREEPLAY: rec_set(REC_COIN, v ? COIN_FREE_PLAY : COIN_DEFAULT); break;
+#endif
     case I_SEGAL: m2_segal_unlocked = v; port_save(); break;
     case I_COLOR: m2_alt_color = v; if (v) m2.workram[0x17168] |= 4; else m2.workram[0x17168] &= (uint8_t)~4; port_save(); break;
     case I_DETAIL: m2_max_detail = v; port_save(); break;
@@ -203,6 +291,13 @@ static void item_set(const Item *it, int v)
 
 static void defaults(void)
 {
+#ifdef M2_MANX   /* the game's factory settings (0x2EC0; coin 0x74E08), cabinet, link and calibration left alone */
+    *ram(0x514058) = 1;
+    *ram(0x514059) = 0; *ram(0x51405c) = 0; *ram(0x51405d) = 0; *ram(0x51406a) = 0;
+    for (int k = 0; k < 4; k++) { *ram(0x514066 + k) = 1; *ram(0x514062 + k) = 2; *ram(0x51405e + k) = 1; }
+    mx_coin_set(0);
+    return;
+#endif
     rec_set(REC_COUNTRY, 0);
     rec_set(REC_DIFFICULTY, 2);
     rec_set(REC_RACE, 0);
@@ -381,7 +476,8 @@ static void draw_menu(int w, int h, const Item *items, int n, const char *title,
     G.nv = 0;
     float s = h / 768.0f;
     if (w / 1024.0f < s) s = w / 1024.0f;
-    float pw = 820 * s, row = 44 * s, ph = 150 * s + row * n + 70 * s;
+    float fit = n > 12 ? 12.0f / n : 1.0f, fs = 30 * s * fit;   /* rows shrink past 12 items to keep the panel on screen */
+    float pw = 820 * s, row = 44 * s * fit, ph = 150 * s + row * n + 70 * s;
     float px0 = (w - pw) / 2, py0 = (h - ph) / 2, px1 = px0 + pw, py1 = py0 + ph;
     rect(0, 0, (float)w, (float)h, dim);
     rect(px0, py0, px1, py1, panel);
@@ -389,7 +485,13 @@ static void draw_menu(int w, int h, const Item *items, int n, const char *title,
     slant(px0, py0 + 24 * s, px0 + pw * 0.62f, py0 + 92 * s, 22 * s, orange);
     rect(px0, py0 + 92 * s, px1, py0 + 96 * s, orange);
     text_shadow(px0 + 40 * s, py0 + 32 * s, title, 50 * s, white);
+#if defined(M2_MANX) && defined(M2_DX)
+    text(px0 + pw * 0.66f, py0 + 52 * s, "MANX TT  DX", 26 * s, grey);
+#elif defined(M2_MANX)
+    text(px0 + pw * 0.66f, py0 + 52 * s, "MANX TT  TWIN", 26 * s, grey);
+#else
     text(px0 + pw * 0.66f, py0 + 52 * s, "MOTOR RAID", 26 * s, grey);
+#endif
     float y = py0 + 130 * s;
     for (int i = 0; i < n; i++, y += row) {
         const Item *it = &items[i];
@@ -399,16 +501,16 @@ static void draw_menu(int w, int h, const Item *items, int n, const char *title,
             float c[4] = { red[0] * pulse, red[1], red[2], 1 };
             slant(px0 + 20 * s, y, px1 - 40 * s, y + row - 6 * s, 14 * s, c);
         } else if (i < n - 1) rect(px0 + 40 * s, y + row - 4 * s, px1 - 40 * s, y + row - 3 * s, line);
-        float ty = y + (row - 6 * s - 30 * s) / 2 - 2 * s;
-        text_shadow(px0 + 56 * s, ty, it->label, 30 * s, on ? white : grey);
-        if (it->kind == I_GRAPHICS) text_shadow(px1 - 78 * s, ty, ">", 30 * s, on ? white : grey);
+        float ty = y + (row - 6 * s - fs) / 2 - 2 * s;
+        text_shadow(px0 + 56 * s, ty, it->label, fs, on ? white : grey);
+        if (it->kind == I_GRAPHICS) text_shadow(px1 - 78 * s, ty, ">", fs, on ? white : grey);
         if (it->n) {
             const char *v = it->names[item_get(it)];
-            float vw = text_w(v, 30 * s), vx = px1 - 90 * s - vw;
-            text_shadow(vx, ty, v, 30 * s, on ? yellow : white);
+            float vw = text_w(v, fs), vx = px1 - 90 * s - vw;
+            text_shadow(vx, ty, v, fs, on ? yellow : white);
             if (on) {
-                text_shadow(vx - 40 * s, ty, "<", 30 * s, white);
-                text_shadow(px1 - 78 * s, ty, ">", 30 * s, white);
+                text_shadow(vx - 40 * s, ty, "<", fs, white);
+                text_shadow(px1 - 78 * s, ty, ">", fs, white);
             }
         }
     }

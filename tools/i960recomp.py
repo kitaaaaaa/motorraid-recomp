@@ -541,6 +541,18 @@ _MAX_DETAIL_DX = {
 _MANX = {
     0x3BDA4: ['c->cycles++; goto L_3bda8;'],
     0x3BE2C: ['c->cycles++; goto L_3be30;'],
+    # graphics menu DRAW DISTANCE (m2_inf_draw): the course draw 0x40280 walks the course section list (table 0x401E0
+    # per course: list, first, last, count) from the player's section in one direction, adding each section's polygon
+    # count (model table 0xBB0C), until the total reaches r4 (1000, 1500, or 800 when 0x513FED = 19) or count sections
+    # are drawn. No polygon limit: every section once.
+    0x40300: ['if (m2_inf_draw) c->r[4] = 0x7fffffffu;'],
+    # racers (loop 0x300FC): the TGP gives the distance to each racer; distance / 32 picks the detail level through the
+    # jump table 0x3019C (0: g1 0 g2 0, 1: 0 1, 2-5: 1 2, 6-15: 2 2, 16-63: 2 4) passed to the racer's draw handler
+    # (table 0x30000); past 63 the racer is not drawn (0x30B08). DETAIL (m2_max_detail): level 0 at every distance;
+    # DRAW DISTANCE: racers past 63 drawn at the farthest level
+    0x3018C: ['if (m2_max_detail) c->r[20] = 0; else if (m2_inf_draw && c->r[20] > 0x3fu) c->r[20] = 0x3fu;'],
+    # and a racer is skipped once the counter 0x5BBBDC reaches r7 (1500, or 1000 when 0x513FED = 19): never skipped
+    0x3010C: ['if (m2_max_detail || m2_inf_draw) c->r[21] = 0;'],
 }
 # --manx-feel (needs Motor Raid: its handling, user's choices): the slide fades with a 0.35 s time constant (60 Hz)
 # instead of dropping to 0 (0x3F650), and the player camera aims along the direction of travel from the last two
