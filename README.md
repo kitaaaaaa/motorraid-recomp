@@ -127,7 +127,18 @@ Under **GRAPHICS**:
 | SHALLOW ROAD | FILLED: no gaps where the road is seen nearly edge-on |
 | SHADING | FLAT (arcade) or SMOOTH |
 
-In Manx TT, the menu has GRAPHICS only, and without DETAIL or DRAW DISTANCE.
+In Manx TT, the menu has its own arcade test-menu settings:
+
+- country
+- race mode (RACE or T.T.)
+- number of laps, difficulty and revise mode, each set separately for the Laxey and TT courses
+- attract sound
+- bike colour
+- start switch
+- free play
+
+It also has **GRAPHICS** (the same settings as above) and **RESTORE DEFAULTS**. Cabinet type and link type are left
+out, because the build sets the cabinet. The banner shows MANX TT TWIN or MANX TT DX.
 
 ### Command-line options
 
@@ -136,7 +147,7 @@ In Manx TT, the menu has GRAPHICS only, and without DETAIL or DRAW DISTANCE.
 | `--aspect W:H` | Widescreen, e.g. `16:9`. The picture is widened at the sides, and in Motor Raid the race HUD moves out to the screen edges. |
 | `--scale N` | Window size: N × 384 lines (default 2) |
 | `--res N\|auto` | Internal resolution: N × 384 lines, or `auto` to match the window (default 1) |
-| `--max-detail` | Both DETAIL and DRAW DISTANCE at maximum for this run (Motor Raid) |
+| `--max-detail` | Both DETAIL and DRAW DISTANCE at maximum for this run |
 | `--no-gamma` | Turns off gamma correction |
 | `--m1vol P` | DX builds: volume of the extra sound board, in percent (default 15) |
 | `--motor light\|medium\|heavy` | Manx TT DX: strength of the cabinet bike's motor (default medium) |
@@ -146,10 +157,9 @@ In Manx TT, the menu has GRAPHICS only, and without DETAIL or DRAW DISTANCE.
 
 - The Manx TT course in Motor Raid (stage 7) needs files captured from a Manx TT run, which the installer can't
   make. Builds made by the installer don't have it.
-- In Manx TT, the race HUD isn't widened, and the settings menu only has graphics options.
+- In Manx TT, the race HUD isn't widened.
 - In Motor Raid DX, the "STAGE n" label isn't moved out for widescreen.
-- Manx TT Twin is forced to Twin cabinet mode in code. A fresh Manx TT save defaults to Deluxe, and the save file's
-  checksum isn't known.
+- Manx TT Twin is forced to Twin cabinet mode in code, because a fresh Manx TT save defaults to Deluxe.
 
 ## Layout
 
