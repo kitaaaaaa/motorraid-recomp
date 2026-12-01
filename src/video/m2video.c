@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "glload.h"
 #include "m2video.h"
 
@@ -246,9 +247,10 @@ static const char *kHudFs =
     "uniform sampler2D uHud;\n"
     "uniform usampler2D uCls;\n"
     "uniform int uRes, uEx;\n"
+    "uniform vec2 uClP, uClS, uClR;   /* dial cluster (class 4): pivot, shift (layer pixels, y up), cos and sin of its turn over its size */\n"
     "bool take(int sx, int y, uint k)\n"
     "{\n"
-    "    if (sx < 0 || sx >= 496) return false;\n"
+    "    if (sx < 0 || sx >= 496 || y < 0 || y >= 384) return false;\n"
     "    vec4 c = texelFetch(uHud, ivec2(sx, y), 0);\n"
     "    if (c.a == 0.0 || texelFetch(uCls, ivec2(sx >> 3, y >> 3), 0).r != k) return false;\n"
     "    oColor = c;\n"
@@ -257,6 +259,9 @@ static const char *kHudFs =
     "void main()\n"
     "{\n"
     "    int x = int(gl_FragCoord.x) / uRes, y = int(gl_FragCoord.y) / uRes;\n"
+    "    vec2 d = vec2(float(x - uEx), float(y)) - uClP - uClS;\n"
+    "    vec2 q = uClP + vec2(uClR.x * d.x + uClR.y * d.y, -uClR.y * d.x + uClR.x * d.y);\n"
+    "    if (take(int(floor(q.x)), int(floor(q.y)), 4u)) return;\n"
     "    if (take(x - uEx, y, 2u) || take(x, y, 1u) || take(x - 2 * uEx, y, 3u)) return;\n"
     "    discard;\n"
     "}\n";
@@ -276,9 +281,9 @@ static struct {
     GLint uSheet, uPal, uXlat, uHigh, uGamma;
     GLuint polyProg, polyVao, polyVbo, polyInfo, tex0, tex1, luma, tex2, tex3, luma1, fbo, fboTex;
     GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, pDither, pFilter, uRes, uEx;
-    int dither, filter;   /* graphics options (m2video_options) */
+    int dither, filter, options_set;   /* graphics options (m2video_options) */
     GLuint hudProg, hudFbo, hudTex, clsTex;
-    GLint hHud, hCls, hRes, hEx;
+    GLint hHud, hCls, hRes, hEx, hClP, hClS, hClR;
     int wide_w, ex, res_set, res, fb_w, fb_h; float aspect;   /* frame width (native pixels), extra each side, internal scale */
     uint8_t cls[48][62];   /* side per 8x8 cell of the HUD layer (rows bottom-up) */
     float *verts; size_t vcap;
@@ -360,6 +365,9 @@ int m2video_init(int gamma)
     V.pFilter = glGetUniformLocation(V.polyProg, "uFilter");
     V.hHud = glGetUniformLocation(V.hudProg, "uHud");
     V.hCls = glGetUniformLocation(V.hudProg, "uCls");
+    V.hClP = glGetUniformLocation(V.hudProg, "uClP");
+    V.hClS = glGetUniformLocation(V.hudProg, "uClS");
+    V.hClR = glGetUniformLocation(V.hudProg, "uClR");
     V.hRes = glGetUniformLocation(V.hudProg, "uRes");
     V.hEx = glGetUniformLocation(V.hudProg, "uEx");
     V.uSheet = glGetUniformLocation(V.prog, "uSheet");
@@ -413,7 +421,7 @@ int m2video_init(int gamma)
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { fprintf(stderr, "video: framebuffer incomplete\n"); return 0; }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (!V.wide_w) m2video_config(496, 0, 1);
-    if (!V.dither && !V.filter) { V.dither = 1; V.filter = 1; }
+    if (!V.options_set) { V.dither = 1; V.filter = 1; }   /* defaults when no settings were given */
     V.lin = calloc(1, 1024 * 1024);
     V.last_char = calloc(1, 0x80000);
     V.gamma = gamma;
@@ -590,6 +598,7 @@ static int build_polygons(const M2Video *in)
 void m2video_options(int dither, int filter)
 {
     V.dither = dither;
+    V.options_set = 1;
     V.filter = filter;
 }
 
@@ -698,6 +707,13 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     glUniform1i(V.uHigh, 1);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     classify_hud(in);
+    {   /* Manx TT HEAD CAMERA: the flat dial cluster (cells 18-43 across, 34-47 down: the dial face, its panel and
+         * lights, SHIFT and SPEED, measured from a race frame) follows the needle (src/video/m2geo.c) */
+        extern int m2geo_cluster_on;
+        if (m2geo_cluster_on)
+            for (int cy = 34; cy < 48; cy++)
+                for (int cx = 18; cx < 44; cx++) V.cls[47 - cy][cx] = 4;
+    }
     glActiveTexture(GL_TEXTURE0 + 3);
     glBindTexture(GL_TEXTURE_2D, V.clsTex);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 62, 48, GL_RED_INTEGER, GL_UNSIGNED_BYTE, V.cls);
@@ -774,6 +790,19 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     glUniform1i(V.hCls, 3);
     glUniform1i(V.hRes, V.res);
     glUniform1i(V.hEx, V.ex);
+    {   /* the cluster's pivot is the needle's hub, measured at layer pixel (244, 328 down) */
+        extern int m2geo_cluster_on;
+        extern float m2geo_cluster[4];
+        if (m2geo_cluster_on) {
+            glUniform2f(V.hClP, 244.0f, 384.0f - 328.0f);
+            glUniform2f(V.hClS, m2geo_cluster[0], m2geo_cluster[1]);
+            glUniform2f(V.hClR, cosf(m2geo_cluster[2]) / m2geo_cluster[3], sinf(m2geo_cluster[2]) / m2geo_cluster[3]);
+        } else {
+            glUniform2f(V.hClP, 0, 0);
+            glUniform2f(V.hClS, 0, 0);
+            glUniform2f(V.hClR, 1, 0);
+        }
+    }
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     /* scale to the window, keeping the frame's shape (bars fill the rest) */
@@ -789,4 +818,31 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     glBlitFramebuffer(0, 0, V.fb_w, V.fb_h, dx, dy, dx + dw, dy + dh, GL_COLOR_BUFFER_BIT,
                       V.fb_h > dh ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+/* The last frame at its native size (frame width x 384), bottom-up BGRA rows, for the DX cabinet visualizer's
+ * screen (work/export/dx_cabinet/visualizer). Returns 0 if it does not fit in cap bytes. */
+int m2video_native_frame(uint8_t *bgra, size_t cap, int *w, int *h)
+{
+    static GLuint fbo, tex;
+    static int tw;
+    if ((size_t)V.wide_w * 384 * 4 > cap || !V.fb_w) return 0;
+    if (!fbo || tw != V.wide_w) {
+        tw = V.wide_w;
+        if (!tex) glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, 384, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (!fbo) glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, V.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glBlitFramebuffer(0, 0, V.fb_w, V.fb_h, 0, 0, tw, 384, GL_COLOR_BUFFER_BIT, V.fb_h > 384 ? GL_LINEAR : GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, tw, 384, 0x80E1 /* GL_BGRA */, GL_UNSIGNED_BYTE, bgra);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    *w = tw; *h = 384;
+    return 1;
 }

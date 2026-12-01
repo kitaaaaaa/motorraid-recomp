@@ -135,7 +135,12 @@ static void mx_coin_set(int s)   /* as the coin screen (0x75D28..0x75E0C, flags 
 #endif
 
 static const char *port_ini;
-static int g_dither = 1, g_filter = 1;   /* graphics: dither 0 off, 1 original, 2 scaled; texture filter 0 off, 1 on */
+static int g_dither = 1, g_filter = 1;
+/* widescreen (shape of the picture; OFF = the arcade's 496x384) and internal resolution (0 = follow the window) */
+static const float kAspect[] = { 0, 16.0f / 10.0f, 16.0f / 9.0f, 21.0f / 9.0f };
+enum { WIDE_N = 4 };
+static int g_wide, g_res = 1;
+static float g_aspect;   /* the shape in use (a --aspect value may be none of kAspect: g_wide = WIDE_N) */   /* graphics: dither 0 off, 1 original, 2 scaled; texture filter 0 off, 1 on */
 
 static void port_save(void)
 {
@@ -144,10 +149,13 @@ static void port_save(void)
     char map[256];
     music_format_map(map, sizeof map);
     fprintf(f, "# Motor Raid port options (the arcade settings are in the EEPROM file)\nsegal_unlocked=%d\nalt_color=%d\n"
-            "# graphics\nmax_detail=%d\ninfinite_draw=%d\ndither=%d\ntexture_filter=%d\nshallow_road=%d\nsmooth_shading=%d\n"
+            "# graphics (widescreen: 0 off, 1 16:10, 2 16:9, 3 21:9; resolution: 0 auto, n = n x 384 lines)\n"
+            "max_detail=%d\ninfinite_draw=%d\ndither=%d\ntexture_filter=%d\nshallow_road=%d\nsmooth_shading=%d\n"
+            "widescreen=%d\nresolution=%d\nonboard_rider=%d\nhead_tilt=%d\nhead_smoothing=%d\n"
             "# music: 1 = Manx TT songs (its sound ROMs in <roms>/manxtt); map: Motor Raid song:Manx TT song, hex (xx = none)\n"
             "manx_music=%d\nmusic_map=%s\n",
             m2_segal_unlocked, m2_alt_color, m2_max_detail, m2_inf_draw, g_dither, g_filter, m2geo_shallow_fill, m2geo_smooth_shading,
+            g_wide < WIDE_N ? g_wide : 0, g_res, m2_onboard_rider, m2geo_head_tilt, m2geo_head_smooth,
             music_manx, map);
     fclose(f);
 }
@@ -170,8 +178,47 @@ void menu_init(const char *path)
         else if (sscanf(line, "texture_filter=%d", &v) == 1) g_filter = v != 0;
         else if (sscanf(line, "shallow_road=%d", &v) == 1) m2geo_shallow_fill = v != 0;
         else if (sscanf(line, "smooth_shading=%d", &v) == 1) m2geo_smooth_shading = v != 0;
+        else if (sscanf(line, "widescreen=%d", &v) == 1) g_wide = v < 0 || v >= WIDE_N ? 0 : v;
+        else if (sscanf(line, "head_smoothing=%d", &v) == 1) m2geo_head_smooth = v < 0 || v > 3 ? 1 : v;
+        else if (sscanf(line, "head_tilt=%d", &v) == 1) m2geo_head_tilt = v < 0 || v > 45 ? 0 : v / 5 * 5;
+        else if (sscanf(line, "onboard_rider=%d", &v) == 1) { m2_onboard_rider = v < 0 || v > 2 ? 0 : v; m2geo_head_cam = m2_onboard_rider == 2; }
+        else if (sscanf(line, "resolution=%d", &v) == 1) g_res = v < 0 || v > 8 ? 1 : v;
     fclose(f);
     m2video_options(g_dither, g_filter);
+}
+
+/* frame width for a shape, as --aspect always did: the 4:3 picture plus extra at the sides */
+static void video_apply(void)
+{
+    float a = g_aspect;
+    int wide_w = 496;
+    if (a > 0) { if (a < 4.0f / 3.0f) a = 4.0f / 3.0f; wide_w = (int)(496.0f * a * 0.75f + 0.5f); }
+    m2video_config(wide_w, a, g_res);
+}
+
+void menu_video(float *aspect, int *res, int aspect_given, int res_given)
+{
+    if (aspect_given) {
+        g_aspect = *aspect;
+        g_wide = WIDE_N;
+        for (int i = 0; i < WIDE_N; i++) if (fabsf(kAspect[i] - *aspect) < 0.001f) g_wide = i;
+    } else g_aspect = kAspect[g_wide];
+    if (res_given) g_res = *res;
+    *aspect = g_aspect;
+    *res = g_res;
+    video_apply();
+}
+
+/* a new shape: a normal window keeps its height and takes the shape's width (fullscreen and maximized stay) */
+static void video_window(HWND hwnd)
+{
+    if (!(GetWindowLongA(hwnd, GWL_STYLE) & WS_CAPTION) || IsZoomed(hwnd)) return;
+    RECT c;
+    GetClientRect(hwnd, &c);
+    int ch = c.bottom - c.top, cw = (int)(ch * (g_aspect > 0 ? g_aspect : 496.0f / 384.0f) + 0.5f);
+    RECT r = { 0, 0, cw, ch };
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    SetWindowPos(hwnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 }
 
 /* ---------------- items ---------------- */
@@ -188,6 +235,12 @@ static const char *kDraw[] = { "ORIGINAL", "INFINITE" };
 static const char *kDither[] = { "OFF", "ORIGINAL", "SCALED" };
 static const char *kShallow[] = { "ORIGINAL", "FILLED" };
 static const char *kShading[] = { "FLAT", "SMOOTH" };
+static const char *kTilt[] = { "0 DEG", "5 DEG", "10 DEG", "15 DEG", "20 DEG", "25 DEG", "30 DEG", "35 DEG", "40 DEG", "45 DEG" };
+static const char *kSmooth[] = { "OFF", "LOW", "MEDIUM", "HIGH" };
+static const char *kOnboard[] = { "OFF", "NO HEAD", "HEAD CAMERA" };
+static const char *kWide[] = { "OFF", "16:10", "16:9", "21:9", "CUSTOM" };
+static const char *kRes[] = { "AUTO", "1X", "2X", "3X", "4X", "5X", "6X", "7X", "8X" };
+static const char *kMusic[] = { "MOTOR RAID", "MANX TT" };
 #ifdef M2_MANX   /* the test menu's value names (0x70280..) */
 static const char *kMxCountry[] = { "JAPAN", "USA", "EXPORT" };
 static const char *kMxRace[] = { "RACE", "T.T." };
@@ -200,7 +253,7 @@ static const char *kMxColor[] = { "RED (No.1)", "BLUE (No.2)", "YELLOW (No.3)", 
 static char kRaceText[22][12];
 static const char *kRace[22];
 
-enum { I_REC, I_MX, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_SHADING, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
+enum { I_REC, I_MX, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_SHADING, I_WIDE, I_RES, I_MUSIC, I_ONBOARD, I_TILT, I_SMOOTH, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
 typedef struct { const char *label, *help; int kind, rec, n; const char **names; } Item;
 static const Item kItems[] = {
 #ifdef M2_MANX   /* Manx TT: its test menu's GAME ASSIGNMENTS (not cabinet or link type: the build sets the cabinet) */
@@ -229,6 +282,9 @@ static const Item kItems[] = {
     { "FREE PLAY", "Start without coins", I_FREEPLAY, REC_COIN, 2, kOnOff },
     { "SEGAL", "Port option: the bonus course's code counts as entered", I_SEGAL, 0, 2, kSegal },
     { "BIKE COLOR", "Port option: your bike in the CPU racers' colours (next race)", I_COLOR, 0, 2, kColor },
+#ifndef NO_MANX
+    { "MUSIC", "Port option: Manx TT's songs in place of Motor Raid's (from the next start)", I_MUSIC, 0, 2, kMusic },
+#endif
     { "GRAPHICS", "Detail, draw distance, dither and texture filtering", I_GRAPHICS, 0, 0, NULL },
     { "RESTORE DEFAULTS", "Factory settings for the game options above (not graphics)", I_DEFAULTS, 0, 0, NULL },
     { "CLOSE", "Back to the game", I_CLOSE, 0, 0, NULL },
@@ -242,6 +298,13 @@ static const Item kGfx[] = {
     { "TEXTURE FILTER", "ON: the hardware's bilinear filtering; OFF: sharp texels", I_FILTER, 0, 2, kOnOff },
     { "SHALLOW ROAD", "FILLED: no gaps where the road is seen nearly edge-on (arcade: ORIGINAL)", I_SHALLOW, 0, 2, kShallow },
     { "SHADING", "SMOOTH: curved models blended across faces (arcade: FLAT, one shade per face)", I_SHADING, 0, 2, kShading },
+#ifdef M2_MANX
+    { "ONBOARD RIDER", "On-bike view: your bike and rider drawn, no head; HEAD CAMERA: the view moves with the head (arcade: OFF)", I_ONBOARD, 0, 3, kOnboard },
+    { "HEAD TILT", "HEAD CAMERA: how far the view is turned up from where the head looks", I_TILT, 0, 10, kTilt },
+    { "HEAD SMOOTHING", "HEAD CAMERA: how gently the view follows the head", I_SMOOTH, 0, 4, kSmooth },
+#endif
+    { "WIDESCREEN", "Picture shape: the 4:3 arcade picture widened at the sides (OFF: arcade)", I_WIDE, 0, WIDE_N, kWide },
+    { "RESOLUTION", "Internal resolution: 1X = the arcade's 496x384; AUTO follows the window", I_RES, 0, 9, kRes },
     { "BACK", "Back to the settings", I_BACK, 0, 0, NULL },
 };
 enum { NGFX = sizeof kGfx / sizeof kGfx[0] };
@@ -264,6 +327,12 @@ static int item_get(const Item *it)
     case I_FILTER: return g_filter;
     case I_SHALLOW: return m2geo_shallow_fill;
     case I_SHADING: return m2geo_smooth_shading;
+    case I_WIDE: return g_wide;
+    case I_RES: return g_res;
+    case I_MUSIC: return music_manx;
+    case I_ONBOARD: return m2_onboard_rider;
+    case I_TILT: return m2geo_head_tilt / 5;
+    case I_SMOOTH: return m2geo_head_smooth;
     }
     return 0;
 }
@@ -286,6 +355,12 @@ static void item_set(const Item *it, int v)
     case I_FILTER: g_filter = v; m2video_options(g_dither, g_filter); port_save(); break;
     case I_SHALLOW: m2geo_shallow_fill = v; port_save(); break;
     case I_SHADING: m2geo_smooth_shading = v; port_save(); break;
+    case I_WIDE: g_wide = v; g_aspect = kAspect[v]; video_apply(); port_save(); break;
+    case I_RES: g_res = v; video_apply(); port_save(); break;
+    case I_MUSIC: music_manx = v; port_save(); break;
+    case I_TILT: m2geo_head_tilt = v * 5; port_save(); break;
+    case I_SMOOTH: m2geo_head_smooth = v; port_save(); break;
+    case I_ONBOARD: m2_onboard_rider = v; m2geo_head_cam = v == 2; port_save(); break;
     }
 }
 
@@ -572,13 +647,14 @@ void menu_poll(HWND hwnd, HDC dc, void (*redraw)(int w, int h))
             if (it->n && (p & (NAV_LEFT | NAV_RIGHT))) {
                 int v = item_get(it) + ((p & NAV_RIGHT) ? 1 : -1);
                 item_set(it, (v + it->n) % it->n);
+                if (it->kind == I_WIDE) video_window(hwnd);
             }
             if (p & NAV_OK) {
                 if (it->kind == I_DEFAULTS) defaults();
                 else if (it->kind == I_CLOSE) open = 0;
                 else if (it->kind == I_GRAPHICS) { items = kGfx; n = NGFX; sel = 0; p = 0; }
                 else if (it->kind == I_BACK) p = NAV_BACK;
-                else if (it->n) item_set(it, (item_get(it) + 1) % it->n);
+                else if (it->n) { item_set(it, (item_get(it) + 1) % it->n); if (it->kind == I_WIDE) video_window(hwnd); }
             }
             if ((p & NAV_BACK) && items == kGfx) {
                 items = kItems; n = NITEMS;

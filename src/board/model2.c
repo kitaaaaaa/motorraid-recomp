@@ -20,6 +20,7 @@
 M2 m2;
 int m2_max_detail;   /* no levels of detail (--max-detail, graphics menu) */
 int m2_inf_draw;     /* no draw distance (--max-detail, graphics menu) */
+int m2_onboard_rider, m2_hide_head, m2_skip_part, m2_part_n;   /* Manx TT ONBOARD RIDER: patches in tools/i960recomp.py */
 int m2_segal_unlocked, m2_segal_done;   /* settings menu SEGAL option; the patch in tools/i960recomp.py */
 int m2_alt_color;   /* settings menu BIKE COLOR option (the CPU-colour code); tools/i960recomp.py */
 
@@ -627,11 +628,56 @@ void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
     memcpy(stub_page(a) + (a & 0xffff), &v, (size_t)size);
 }
 
+#ifdef M2_MANX
+/* ONBOARD RIDER: steady hands. The rider's animation (motion table 0x45320 in the program ROM: one pointer per
+ * motion to its records, 0x12C bytes each = 15 parts x 20 bytes: angles int16 at +0, +2, +4, position at +8) holds
+ * both hands (parts 11 and 12) at a middle angle of exactly 90 degrees, where the other two flip from record to
+ * record (in the data ROM itself): the hands snap. For the riding motions 1, 3 and 6 (the user's choice) a copy of
+ * the records is kept in data memory the game does not use (0x3800000, past Manx TT's data ROMs), with each hand
+ * at the angles its motion uses most; the own rider's draw reads the copy in the on-bike view (m2_hands_tab,
+ * patches in tools/i960recomp.py). */
+#define HANDS_COPY 0x3800000u
+static uint32_t hands_src[3], hands_dst[3];
+static void hands_init(void)
+{
+    static const int motions[3] = { 1, 3, 6 };
+    uint32_t at = HANDS_COPY;
+    for (int i = 0; i < 3; i++) {
+        uint32_t a, b;
+        memcpy(&a, m2.prog + 0x45320 + 4 * motions[i], 4);
+        memcpy(&b, m2.prog + 0x45320 + 4 * (motions[i] + 1), 4);
+        uint32_t n = (b - a) / 0x12c, size = n * 0x12c;
+        uint8_t *src = m2.data + (a - 0x2000000), *dst = m2.data + (at - 0x2000000);
+        memcpy(dst, src, size);
+        for (int part = 11; part <= 12; part++) {
+            uint32_t best = 0, best_n = 0;
+            for (uint32_t k = 0; k < n; k++) {   /* the angles most records of this motion have */
+                uint32_t cnt = 0;
+                for (uint32_t j = 0; j < n; j++) cnt += !memcmp(src + k * 0x12c + part * 20, src + j * 0x12c + part * 20, 6);
+                if (cnt > best_n) { best_n = cnt; best = k; }
+            }
+            for (uint32_t k = 0; k < n; k++) memcpy(dst + k * 0x12c + part * 20, src + best * 0x12c + part * 20, 6);
+        }
+        hands_src[i] = a; hands_dst[i] = at;
+        at += (size + 15) & ~15u;
+    }
+}
+uint32_t m2_hands_tab(uint32_t p)   /* a motion's records: the steady-hands copy for the own rider, on-bike */
+{
+    if (m2_hide_head)
+        for (int i = 0; i < 3; i++) if (p == hands_src[i]) return hands_dst[i];
+    return p;
+}
+#endif
+
 /* ---------------- setup ---------------- */
 void m2_init(const char *romdir, const char *eeprom_path)
 {
     m2io_init(eeprom_path);
     load_roms(romdir);
+#ifdef M2_MANX
+    hands_init();
+#endif
 #ifndef M2_MANX
     manx_init(romdir, "work/manx");   /* stage 7 (src/board/manx.c); the captured video state lives in work/manx */
 #endif

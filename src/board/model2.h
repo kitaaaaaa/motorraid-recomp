@@ -37,6 +37,7 @@ extern M2 m2;
 extern int m2_segal_unlocked;   /* settings menu: Segal code counts as entered (tools/i960recomp.py) */
 extern int m2_alt_color;        /* settings menu: player bike in the CPU colours (tools/i960recomp.py) */
 extern int m2_max_detail;   /* no levels of detail: game-code patches in tools/i960recomp.py */
+extern int m2_onboard_rider;   /* Manx TT: own bike and rider in the on-bike view, no head: patch in tools/i960recomp.py */
 extern int m2_inf_draw;     /* no draw distance: game-code patches in tools/i960recomp.py */
 void m2_init(const char *romdir, const char *eeprom_path);   /* eeprom_path NULL = blank, not saved */
 

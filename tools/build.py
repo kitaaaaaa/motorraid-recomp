@@ -251,7 +251,12 @@ def build(variant):
         recompile_i960(W + '/code.bin', G + '/i960', KNOWN['motoraid_dx']['i960'],
                        ['--plain', '--dx-port'] + ([] if have_manx else ['--dx-twin-engine']))
         recompile_m68k(W + '/snd.bin', G + '/m68k', KNOWN['motoraid_dx']['m68k'])
-        defs += ['-DM2_DX', '-DNO_MANX']
+        defs += ['-DM2_DX']
+        if have_manx:   # Manx TT soundtrack, as on the Twin
+            write(W + '/snd_manx.bin', swapped(MANX_DIR + '/epr-18924a.30', 0x80000))
+            recompile_m68k(W + '/snd_manx.bin', G + '/m68k_manx', KNOWN['manx']['m68k'], ['--prefix', 'manx_'])
+        else:
+            defs.append('-DNO_MANX')
     else:
         prog = bytearray(0x80000)
         prog[:0x40000] = load32_word(MANX_DIR, 'epr-18822d.12', 'epr-18823d.13')
@@ -294,7 +299,7 @@ def build(variant):
     for s in glob.glob(G + '/m68k/*.c'):
         jobs.append((s, 'snd_' + os.path.splitext(os.path.basename(s))[0], GF, False))
     jobs.append((G + '/tgp.c', 'tgp', GF, False))
-    if os.path.isdir(G + '/m68k_manx') and variant == 'motoraid_twin':
+    if os.path.isdir(G + '/m68k_manx') and variant in ('motoraid_twin', 'motoraid_dx') and have_manx:
         for s in ('src/snd/sndboard.c', 'src/snd/scsp.c', 'src/snd/m68k_rt.c'):
             jobs.append((s, 'sndmanx_' + os.path.splitext(os.path.basename(s))[0], MXF, False))
         for s in glob.glob(G + '/m68k_manx/*.c'):

@@ -8,6 +8,7 @@
  *                 (no draw distance) and every other racer at full
  *                 detail with its rider (no levels of detail), with no polygon budgets
  *                 (patches in tools/i960recomp.py; docs/model-format.md section 12)
+ *   --hidden      run with no window shown (the DX cabinet visualizer's own copy, for its screen)
  *   Alt+Enter     toggles borderless fullscreen
  *   F1 / pad Back+Start  settings menu (src/ui/menu.c); F3 is the arcade Service button
  *   --record N    write N frames as raw bottom-up BGR (window size) to stdout, as fast as it runs,
@@ -31,6 +32,7 @@
 #include "board/manx.h"
 #include "video/glload.h"
 #include "video/m2video.h"
+#include "video/m2geo.h"
 #include "platform/input_win.h"
 #include "snd/sndboard.h"
 #include "snd/music.h"
@@ -205,6 +207,38 @@ static void script_inputs(void)
     }
 }
 
+/* DX cabinet visualizer (work/export/dx_cabinet/visualizer): while one is open it holds the shared memory
+ * "Local\M2CabScreen_<tag>" and writes its tick count there; each frame then goes there at native size for the
+ * cabinet model's screen. Layout: u32 sequence (odd while writing), width, height, process id, visualizer tick, then
+ * bottom-up BGRA rows. --hidden starts the game with no window shown (the visualizer's own copy). */
+static int hidden;
+#define CABSCREEN_BYTES (32 + 2048 * 384 * 4)
+static void cabscreen_publish(void)
+{
+    static HANDLE map;
+    static uint8_t *view;
+    static unsigned probe;
+    if (!view) {
+        if (probe++ % 60) return;   /* look for a visualizer about once a second */
+        map = OpenFileMappingA(FILE_MAP_WRITE | FILE_MAP_READ, FALSE, "Local\\M2CabScreen_" GAME_TAG);
+        if (!map) return;
+        view = MapViewOfFile(map, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, CABSCREEN_BYTES);
+        if (!view) { CloseHandle(map); map = NULL; return; }
+    }
+    volatile uint32_t *hd = (volatile uint32_t *)view;
+    if (GetTickCount() - hd[4] > 3000) {   /* the visualizer has gone */
+        UnmapViewOfFile(view); CloseHandle(map); view = NULL; map = NULL;
+        return;
+    }
+    int w, h;
+    uint32_t seq = hd[0] | 1;
+    hd[0] = seq;
+    MemoryBarrier();
+    if (m2video_native_frame(view + 32, CABSCREEN_BYTES - 32, &w, &h)) { hd[1] = (uint32_t)w; hd[2] = (uint32_t)h; hd[3] = GetCurrentProcessId(); }
+    MemoryBarrier();
+    hd[0] = seq + 1;
+}
+
 /* the last game frame again, for the settings menu (the game is paused under it) */
 static void redraw_game(int w, int h)
 {
@@ -230,6 +264,7 @@ static void on_frame(void)
                    &m2.geo_frame, m2.texram0, m2.texram1, m2.lumaram, 84 + hs, 130 + vs, m2.tile_writer,
                    manx_texram0, manx_texram1, manx_pal, manx_xlat, manx_luma };
     m2video_frame(&in, r.right - r.left, r.bottom - r.top);
+    cabscreen_publish();
     if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top);
     if (record_frames) {
         /* bottom-up BGR rows, window size */
@@ -263,9 +298,6 @@ static void on_frame(void)
                 (unsigned long long)m2.frame, m2.geo_frame.count, i960_game_frames - gf0, uart_bytes_sent - sent0, uart_busy_reads - busy0,
                 snd_underruns, scsp_midi_overflows);
         gf0 = i960_game_frames; busy0 = uart_busy_reads; sent0 = uart_bytes_sent;
-        char t[128];
-        snprintf(t, sizeof t, GAME_NAME " - frame %llu", (unsigned long long)m2.frame);
-        SetWindowTextA(hwnd, t);
     }
 }
 
@@ -274,6 +306,7 @@ int main(int argc, char **argv)
     const char *roms = GAME_ROMS;
     int gamma = 1, scale = 2, res = 1;
     float aspect = 0;
+    int aspect_given = 0, res_given = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gamma")) gamma = 0;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
@@ -283,12 +316,13 @@ int main(int argc, char **argv)
 #ifdef M2_DX
         else if (!strcmp(argv[i], "--m1vol") && i + 1 < argc) { extern void m1_set_volume(int percent); m1_set_volume(atoi(argv[++i])); }
 #endif
-        else if (!strcmp(argv[i], "--res") && i + 1 < argc) { i++; res = !strcmp(argv[i], "auto") ? 0 : atoi(argv[i]); if (res < 0) res = 1; }
+        else if (!strcmp(argv[i], "--res") && i + 1 < argc) { i++; res_given = 1; res = !strcmp(argv[i], "auto") ? 0 : atoi(argv[i]); if (res < 0) res = 1; }
         else if (!strcmp(argv[i], "--aspect") && i + 1 < argc) {
             float aw = 0, ah = 0;
-            if (sscanf(argv[++i], "%f:%f", &aw, &ah) == 2 && aw > 0 && ah > 0) aspect = aw / ah;
+            if (sscanf(argv[++i], "%f:%f", &aw, &ah) == 2 && aw > 0 && ah > 0) { aspect = aw / ah; aspect_given = 1; }
         }
         else if (!strcmp(argv[i], "--max-detail")) max_detail_arg = 1;
+        else if (!strcmp(argv[i], "--hidden")) hidden = 1;
         else if (!strcmp(argv[i], "--record") && i + 1 < argc) record_frames = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--shot") && i + 2 < argc) { shot_frame = strtoull(argv[++i], NULL, 10); shot_path = argv[++i]; }
         else roms = argv[i];
@@ -299,17 +333,15 @@ int main(int argc, char **argv)
     if (!shot_path) { freopen("work/" GAME_TAG "_log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); }
     WNDCLASSA wc = { CS_OWNDC, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_ARROW), NULL, NULL, "motoraid" };
     RegisterClassA(&wc);
-    /* widescreen: the arcade picture fills 4:3, the frame grows sideways to the asked shape */
-    int wide_w = 496;
-    if (aspect > 0) {
-        if (aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
-        wide_w = (int)(496.0f * aspect * 0.75f + 0.5f);
-    }
-    m2video_config(wide_w, aspect, res);
+    /* port options first: the saved widescreen shape and resolution (--aspect / --res replace them for this run);
+     * widescreen: the arcade picture fills 4:3, the frame grows sideways to the asked shape */
+    menu_init("nvram/" GAME_TAG "_port.ini");
+    menu_video(&aspect, &res, aspect_given, res_given);
+    if (aspect > 0 && aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
     int ww = aspect > 0 ? (int)(384 * scale * aspect + 0.5f) : 496 * scale;
     RECT r = { 0, 0, ww, 384 * scale };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    hwnd = CreateWindowA("motoraid", GAME_NAME, WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
+    hwnd = CreateWindowA("motoraid", GAME_NAME, WS_OVERLAPPEDWINDOW | (hidden ? 0 : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT,
                          r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     HGLRC rc;
     if (!gl_create_context(hwnd, &dc, &rc)) return 1;
@@ -336,17 +368,20 @@ int main(int argc, char **argv)
     }
 #endif
     m2_init(roms, "nvram/" GAME_TAG "_eeprom.bin");
-    menu_init("nvram/" GAME_TAG "_port.ini");
     if (max_detail_arg) m2_max_detail = m2_inf_draw = 1;
     if (record_frames) _setmode(_fileno(stdout), _O_BINARY);
     if (!snd_start(roms, !record_frames)) fprintf(stderr, "sound board failed to start; running without sound\n");
-#if !defined(M2_DX) && !defined(M2_MANX)   /* the Junos song patch below is at a Twin program address */
+#ifndef M2_MANX
     else if (music_start(roms, !record_frames)) {
-        /* Junos (stage 0) starts song 00 from the race-start table (prog 0x26390, one "A0 10 nn" per stage), the same
-         * song as the title screen; with the Manx TT music on it starts song 12 (unused by Motor Raid) instead, so
-         * music_map can give Junos its own song */
+        /* Junos (stage 0) starts song 00 from the race-start table (one "A0 10 nn" per stage; Twin prog 0x26390, DX
+         * 0x28850: the same table, read at DX 0x28CDC / 0xA1FB0), the same song as the title screen; with the Manx TT
+         * music on it starts song 12 (unused by Motor Raid) instead, so music_map can give Junos its own song */
         uint32_t junos = 0xa01012;
+#ifdef M2_DX
+        memcpy(m2.prog + 0x28850, &junos, 4);
+#else
         memcpy(m2.prog + 0x26390, &junos, 4);
+#endif
     }
 #endif
     m2.on_frame = on_frame;

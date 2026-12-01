@@ -35,6 +35,11 @@ static void map_defaults(void)
     if (map_init_done) return;
     map_init_done = 1;
     for (int i = 0; i < MUSIC_SONGS; i++) music_map[i] = MUSIC_SILENT;
+    /* built-in map: the user's picks (title 00, coin/select 04, Junos 18 via song 12, Yendas 11, Ido 05, Reef8 17,
+     * Bowel 16, SEGAL 00); the port ini's music_map replaces it */
+    static const int picks[][2] = { { 0x00, 0x00 }, { 0x01, 0x04 }, { 0x03, 0x16 }, { 0x04, 0x11 }, { 0x08, 0x05 },
+                                    { 0x09, 0x17 }, { 0x0b, 0x00 }, { 0x12, 0x18 } };
+    for (int i = 0; i < (int)(sizeof picks / sizeof picks[0]); i++) music_map[picks[i][0]] = picks[i][1];
 }
 
 void music_parse_map(const char *s)

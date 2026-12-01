@@ -43,6 +43,98 @@ static const M2GeoSources *S;
 static M2Frame *F;
 int m2geo_wide_extra;   /* widescreen: pixels added each side of full-width viewports */
 int m2geo_shallow_fill;
+/* HEAD CAMERA (Manx TT, graphics menu ONBOARD RIDER): the player's head is drawn by the game but not by us; its
+ * matrix (the model's place relative to the game's camera) moves the next frame's view into the head.
+ * The player's rider routines write the list words with these return addresses (measured with M2_GEOTRACE:
+ * 0x51330 called from 0x4B288 in a race, 0x58670 called from 0x4B664 in attract mode) and draw the parts in list
+ * order: the head (entry 2 of every list in the part table 0x42920) is their third object */
+int m2geo_head_cam;
+int m2geo_head_tilt = 0;
+int m2geo_head_smooth = 1;   /* graphics menu HEAD SMOOTHING: 0 off, 1 low, 2 medium, 3 high */   /* degrees up (graphics menu HEAD TILT, the user's to set) */
+int m2geo_onboard_frame;   /* set by the game patch when this frame drew the player's rider in the on-bike view */
+static int head_on;   /* this frame: on-bike view with the player's rider */
+static int head_part;   /* the player's rider parts seen so far this frame */
+float m2geo_head_mat[12];   /* this frame's head matrix (head_prescan) */
+int m2geo_head_seen;
+static float head_raw[12];   /* the matrix the game sent, before the head correction */
+static float head_corr[12];
+static int head_corr_on;
+static float bike_mat[12];
+static int hud_win;   /* this frame's list has reached the HUD's 3D window (written by 0x29C18): not corrected */
+float m2geo_dial_mat[12];   /* the tachometer needle (first HUD object, polygons 0x82DA22) */
+int m2geo_dial_seen;
+/* HEAD CAMERA: the needle is moved with the view like the bike (the user's choice); the flat dial cluster around
+ * it follows the needle's move on screen: its shift (pixels, y up), turn (radians) and size, measured from the
+ * needle's origin with and without the correction (src/video/m2video.c) */
+int m2geo_cluster_on;
+float m2geo_cluster[4];   /* this frame's bike body matrix (head_prescan) */
+static int head_gap = 1;   /* no head last frame: the next one sets the reference pose */
+
+static void mat_mul(float *o, const float *a, const float *b)   /* o = a after b (both in the 0x0B layout) */
+{
+    float r[12];
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++)
+            r[3 * j + i] = a[i] * b[3 * j] + a[3 + i] * b[3 * j + 1] + a[6 + i] * b[3 * j + 2];
+    for (int i = 0; i < 3; i++) r[9 + i] = a[i] * b[9] + a[3 + i] * b[10] + a[6 + i] * b[11] + a[9 + i];
+    memcpy(o, r, sizeof r);
+}
+
+/* the view correction from the head's matrix H (q = A p + t, model to camera): camera space to head space */
+int m2geo_rider_motion;   /* the player rider's motion (0x579670), set by the game patch with m2geo_onboard_frame */
+int m2geo_head_correction(float *c, const float *h)
+{
+    /* The head is taken relative to the bike body (O = B^-1 H), smoothed there (HEAD SMOOTHING: each frame the
+     * followed head moves this part of the way to the real one) and put back through this frame's bike: the game's
+     * on-bike camera rides a cushion (its height +0x12C of the bike, up to 12.5, through 0x3DD18, and pitch from
+     * +0x138 / +0x13C) that moves it against the bike in single steps, which the view must not follow.
+     * The view sits at the head and looks the way the head turns away from its riding pose, measured relative to
+     * the bike (motion 1: columns (0 0.66 0.75), (0 -0.75 0.66), (1 0 0); the bike's own axes are the game
+     * camera's), so riding looks straight along the bike. During the start (motion 12, the rider standing: head
+     * turned about 22 degrees up from riding) the view keeps the riding pose. */
+    static const float follow[4] = { 1.0f, 0.5f, 0.3f, 0.15f };
+    static const float ride[3][3] = { { 0.0f, 0.0f, 1.0f }, { 0.66f, -0.75f, 0.0f }, { 0.75f, 0.66f, 0.0f } };   /* [row][column] */
+    static float sm[12];
+    float k = follow[m2geo_head_smooth & 3], o[12], s3[3][3], rv[3][3], a[3][3], r[3][3], t[3];
+    const float *b = bike_mat;
+    for (int j = 0; j < 3; j++)   /* O = B^-1 H: transposed rotation of B times (H - tB) */
+        for (int i = 0; i < 3; i++) o[3 * j + i] = b[3 * i] * h[3 * j] + b[3 * i + 1] * h[3 * j + 1] + b[3 * i + 2] * h[3 * j + 2];
+    float d[3] = { h[9] - b[9], h[10] - b[10], h[11] - b[11] };
+    for (int i = 0; i < 3; i++) o[9 + i] = b[3 * i] * d[0] + b[3 * i + 1] * d[1] + b[3 * i + 2] * d[2];
+    if (head_gap) memcpy(sm, o, sizeof sm);
+    else for (int i = 0; i < 12; i++) sm[i] += k * (o[i] - sm[i]);
+    head_gap = 0;
+    for (int j = 0; j < 3; j++) for (int i = 0; i < 3; i++) s3[i][j] = sm[3 * j + i];
+    for (int j = 0; j < 3; j++) {   /* the smoothed rotation: columns unit length and square again */
+        for (int q = 0; q < j; q++) {
+            float e = s3[0][j] * s3[0][q] + s3[1][j] * s3[1][q] + s3[2][j] * s3[2][q];
+            for (int i = 0; i < 3; i++) s3[i][j] -= e * s3[i][q];
+        }
+        float l = sqrtf(s3[0][j] * s3[0][j] + s3[1][j] * s3[1][j] + s3[2][j] * s3[2][j]);
+        if (l > 0) for (int i = 0; i < 3; i++) s3[i][j] /= l;
+    }
+    /* the view's turn in the bike's frame: the head's pose times the riding pose's inverse; the start: none */
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) rv[i][j] = m2geo_rider_motion == 12 ? (i == j) : s3[i][0] * ride[j][0] + s3[i][1] * ride[j][1] + s3[i][2] * ride[j][2];
+    /* in camera space: A = B's rotation times that, at B (head place) */
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) a[i][j] = b[i] * rv[0][j] + b[3 + i] * rv[1][j] + b[6 + i] * rv[2][j];
+    for (int i = 0; i < 3; i++) t[i] = b[i] * sm[9] + b[3 + i] * sm[10] + b[6 + i] * sm[11] + b[9 + i];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) r[i][j] = a[j][i];   /* the view: A^T (q - t) */
+    /* tilted up by HEAD TILT degrees: camera y is up (the window's top clip plane is at viewport[3]),
+     * so y' = cos y - sin z, z' = sin y + cos z */
+    const float ct = cosf(m2geo_head_tilt * 0.017453293f), st = sinf(m2geo_head_tilt * 0.017453293f);
+    for (int j = 0; j < 3; j++) { float y = r[1][j], z = r[2][j]; r[1][j] = ct * y - st * z; r[2][j] = st * y + ct * z; }
+    for (int j = 0; j < 3; j++) for (int i = 0; i < 3; i++) c[3 * j + i] = r[i][j];
+    for (int i = 0; i < 3; i++) c[9 + i] = -(r[i][0] * t[0] + r[i][1] * t[1] + r[i][2] * t[2]);
+    return 1;
+}
+
+static void head_matrix(void)   /* G.matrix from the game's matrix, through the head correction */
+{
+    if (head_corr_on) mat_mul(G.matrix, head_corr, head_raw);
+    else memcpy(G.matrix, head_raw, sizeof head_raw);
+}
 int m2geo_smooth_shading;
 static float vlum[4] = { -1, -1, -1, -1 };   /* SMOOTH SHADING: the corners of the polygon being pushed (v0..v3) */   /* graphics option SHALLOW ROAD: drop a polygon as facing away only when its corners agree */
 
@@ -484,6 +576,30 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
     case 0x00: push(op >> 23); break;   /* nop */
     case 0x01: case 0x11: {             /* object data */
         uint32_t tpa = in[0], tha = in[1], oba = in[2], obc = in[3];
+        if (hud_win && head_corr_on) {   /* the HUD's 3D window: only the needle moves with the head camera */
+            if (oba == 0x0082da22) {
+                float z0 = head_raw[11], z1 = G.matrix[11];
+                if (z0 > 0 && z1 > 0) {
+                    m2geo_cluster[0] = G.focus.x * (G.matrix[9] / z1 - head_raw[9] / z0);
+                    m2geo_cluster[1] = G.focus.y * (G.matrix[10] / z1 - head_raw[10] / z0);
+                    m2geo_cluster[2] = atan2f(G.matrix[1], G.matrix[0]) - atan2f(head_raw[1], head_raw[0]);
+                    m2geo_cluster[3] = z0 / z1;
+                    m2geo_cluster_on = 1;
+                }
+            } else memcpy(G.matrix, head_raw, sizeof head_raw);
+        }
+        if (hud_win && !m2geo_dial_seen && oba == 0x0082da22) {
+            memcpy(m2geo_dial_mat, head_raw, sizeof head_raw);
+            m2geo_dial_seen = 1;
+        }
+        if (m2geo_head_cam && head_on) {   /* the player's head: keep its matrix, do not draw it */
+            extern uint32_t geo_chain[0x8000][4];
+            uint32_t w = geo_chain[(uint32_t)(in - 1 - S->bufferram) & 0x7fff][0];
+            if ((w == 0x4b28c || w == 0x4b668) && head_part++ == 2) {
+                in += 4;
+                break;
+            }
+        }
         in += 4;
         push(op >> 23); push(tpa); push(tha);
         const uint32_t *obp, *obend;
@@ -512,6 +628,10 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
         break;
     }
     case 0x03: case 0x13:               /* window data */
+        {   /* the HUD's 3D window (dial, course map markers: written by 0x29C18) is not moved by the head camera */
+            extern uint32_t geo_chain[0x8000][4];
+            if (geo_chain[(uint32_t)(in - 1 - S->bufferram) & 0x7fff][0] == 0x29c18) hud_win = 1;
+        }
         push(op >> 23);
         R.cur_window++;
         for (int i = 0; i < 6; i++) { uint32_t y = *in++; push(((y & 0x0fff0000) >> 4) | (y & 0xfff)); }
@@ -548,8 +668,8 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
     case 0x08: case 0x18: push(op >> 23); push((*in++) >> 8); break;
     case 0x09: case 0x19: G.focus.x = u2f(in[0]); G.focus.y = u2f(in[1]); in += 2; break;
     case 0x0a: case 0x1a: G.light = (V3){ u2f(in[0]), u2f(in[1]), u2f(in[2]) }; in += 3; break;
-    case 0x0b: case 0x1b: for (int i = 0; i < 12; i++) G.matrix[i] = u2f(in[i]); in += 12; break;
-    case 0x0c: case 0x1c: for (int i = 0; i < 3; i++) G.matrix[9 + i] = u2f(in[i]); in += 3; break;
+    case 0x0b: case 0x1b: for (int i = 0; i < 12; i++) head_raw[i] = u2f(in[i]); in += 12; head_matrix(); break;
+    case 0x0c: case 0x1c: for (int i = 0; i < 3; i++) head_raw[9 + i] = u2f(in[i]); in += 3; head_matrix(); break;
     case 0x0d: in += 2; break;          /* data memory push: unsupported in MAME too */
     case 0x0e: {                        /* test: FIFO pattern, then ROM checksums (results only logged) */
         in += 32;
@@ -582,6 +702,53 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
     return in;
 }
 
+/* HEAD CAMERA: this frame's head matrix, found before the frame is drawn (the list is walked as geo_command does,
+ * keeping only the 0x0B / 0x0C matrix), so the whole frame is drawn from the head's place in this same frame */
+static int head_prescan(const uint32_t *base, const uint32_t *in, const uint32_t *end, float *head)
+{
+    extern uint32_t geo_chain[0x8000][4];
+    float m[12] = { 0 }, bikes[4][12];
+    int part = 0, nb = 0;
+    for (uint32_t n = 0; in < end && n < 0x8000; n++) {
+        uint32_t op = *in++;
+        if (op & 0x80000000u) { in = base + ((op & 0x1ffff) / 4); continue; }
+        switch ((op >> 23) & 0x1f) {
+        case 0x01: case 0x11: {
+            uint32_t w = geo_chain[(uint32_t)(in - 1 - base) & 0x7fff][0];
+            if (w == 0x302d8) { memcpy(bikes[nb & 3], m, sizeof m); nb++; }   /* the racer handler's own objects */
+            if ((w == 0x4b28c || w == 0x4b668) && part == 0) {
+                if (nb < 4) return 0;
+                memcpy(bike_mat, bikes[(nb - 3) & 3], sizeof bike_mat);   /* 2nd of the last 4 */
+            }
+            if ((w == 0x4b28c || w == 0x4b668) && part++ == 2) { memcpy(head, m, sizeof m); return 1; }
+            in += 4;
+            break;
+        }
+        case 0x02: case 0x12: {
+            in += 8;
+            uint32_t attr;
+            while (in < end && ((attr = *in++) & 3) != 0) in += (attr & 1) ? 8 : 5;
+            break;
+        }
+        case 0x03: case 0x13: in += 6; break;
+        case 0x04: { in++; uint32_t c = *in++; in += c; break; }
+        case 0x05: case 0x15: { in++; uint32_t c = *in++; in += c; break; }
+        case 0x06: { in++; uint32_t c = *in++; in += 2 * c; break; }
+        case 0x07: case 0x17: case 0x08: case 0x18: case 0x10: case 0x16: case 0x1e: in++; break;
+        case 0x09: case 0x19: case 0x0d: in += 2; break;
+        case 0x0a: case 0x1a: in += 3; break;
+        case 0x0b: case 0x1b: for (int i = 0; i < 12; i++) m[i] = u2f(in[i]); in += 12; break;
+        case 0x0c: case 0x1c: for (int i = 0; i < 3; i++) m[9 + i] = u2f(in[i]); in += 3; break;
+        case 0x0e: { in += 32; uint32_t b = *in++; in += 3 * b; break; }
+        case 0x0f: case 0x1f: return 0;
+        case 0x14: { in++; uint32_t c = *in++; in += c; break; }
+        case 0x1d: { in++; uint32_t c = *in++; in += 3 * c; break; }
+        default: break;
+        }
+    }
+    return 0;
+}
+
 int m2geo_dump_frame = -1;   /* set by the host: dump this frame's commands */
 uint32_t m2geo_course_cam[12];   /* capture */
 int m2geo_trace_frame = -1;      /* capture: M2_GEOTRACE */
@@ -594,6 +761,18 @@ void m2geo_parse(const M2GeoSources *src, M2Frame *out)
     if (parsed++ == m2geo_dump_frame) dump_left = 40;
     S = src;
     F = out;
+    hud_win = 0;
+    m2geo_dial_seen = 0;
+    m2geo_cluster_on = 0;
+    head_on = m2geo_onboard_frame;
+    m2geo_onboard_frame = 0;
+    head_corr_on = 0;
+    m2geo_head_seen = 0;
+    head_part = 0;
+    if (m2geo_head_cam && head_on)
+        m2geo_head_seen = head_prescan(src->bufferram, src->bufferram + ((src->read_start & 0x1ffff) / 4), src->bufferram + 0x8000, m2geo_head_mat);
+    if (m2geo_head_seen) head_corr_on = m2geo_head_correction(head_corr, m2geo_head_mat);
+    else head_gap = 1;
     F->count = 0;
     F->ops = F->unknown_ops = 0;
     R.polygon_z = 1e10f;

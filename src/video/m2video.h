@@ -1,6 +1,7 @@
 #ifndef M2VIDEO_H
 #define M2VIDEO_H
 #include <stdint.h>
+#include <stddef.h>
 #include "m2geo.h"
 
 typedef struct M2Video {
@@ -29,5 +30,7 @@ void m2video_config(int wide_w, float aspect, int res);
 /* graphics options: dither 0 = off (translucent polygons blended 50%), 1 = original (checkerboard in native
  * pixels), 2 = scaled (checkerboard in output pixels); filter 0 = nearest texels, 1 = the hardware bilinear */
 void m2video_options(int dither, int filter);
+/* the last frame at native size (frame width x 384), bottom-up BGRA, for the DX cabinet visualizer's screen */
+int  m2video_native_frame(uint8_t *bgra, size_t cap, int *w, int *h);
 
 #endif
