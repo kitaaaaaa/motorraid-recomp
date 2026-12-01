@@ -20,11 +20,12 @@ for g in mr manx; do
   if [ $g = mr ]; then D="-DM2_DX"; else D="-DM2_MANX -DNO_MANX -DM2_DX -DCAB_MANX"; fi
   O="$T/o_$g"; mkdir -p "$O"
   "$CC" $CF $INC $D -c "$S/cabviz.c" -o "$O/cabviz.o"
+  "$CC" $CF $INC $D -c "$S/cabmenu.c" -o "$O/cabmenu.o"
   "$CC" $CF $INC $D -c "$S/m2geo_viz.c" -o "$O/m2geo_viz.o"
   "$CC" $CF $INC $D -c "$T/m2video_viz.c" -o "$O/m2video.o"
   "$CC" $CF $INC $D -c "$R/src/video/glload.c" -o "$O/glload.o"
   X=""
   if [ $g = manx ]; then "$CC" $CF $INC $D -c "$R/src/board/cabinet.c" -o "$O/cabinet.o"; X="$O/cabinet.o"; fi
-  "$CC" "$O/cabviz.o" "$O/m2geo_viz.o" "$O/m2video.o" "$O/glload.o" $X -o "$OUT/cabviz_$g.exe" -lopengl32 -lgdi32 -luser32 -lxinput
+  "$CC" "$O/cabviz.o" "$O/cabmenu.o" "$O/m2geo_viz.o" "$O/m2video.o" "$O/glload.o" $X -o "$OUT/cabviz_$g.exe" -lopengl32 -lgdi32 -luser32 -lxinput
 done
 echo "built: $OUT/cabviz_mr.exe, $OUT/cabviz_manx.exe"

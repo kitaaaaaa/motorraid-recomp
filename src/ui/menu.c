@@ -667,6 +667,7 @@ void menu_poll(HWND hwnd, HDC dc, void (*redraw)(int w, int h))
         redraw(w, h);
         QueryPerformanceCounter(&now);
         if (open) draw_menu(w, h, items, n, items == kGfx ? "GRAPHICS" : "SETTINGS", sel, (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart);
+        { extern void cabscreen_publish_window(int w, int h); cabscreen_publish_window(w, h); }   /* a DX cabinet visualizer's screen */
         SwapBuffers(dc);
         Sleep(15);
     }

@@ -317,7 +317,8 @@ static V3 read_point(const uint32_t **in)
     return p;
 }
 
-static void focus(V3 *p) { p->x *= G.focus.x; p->y *= G.focus.y; }
+float m2geo_viz_focal = 1.0f;   /* the visualizer's on-bike zoom: the focal lengths x this (field of view) */
+static void focus(V3 *p) { p->x *= G.focus.x * m2geo_viz_focal; p->y *= G.focus.y * m2geo_viz_focal; }
 
 static float luminance(uint32_t attr, V3 normal, float dotl, float dotp, int specular)
 {
@@ -549,10 +550,44 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
         if (oba & 0x01000000) { obp = &G.pram1[oba & 0x7fff]; obend = G.pram1 + 0x8000; }
         else if (oba & 0x00800000) { obp = &S->polygon_rom[oba & S->polygon_rom_mask]; obend = S->polygon_rom + S->polygon_rom_mask + 1; }
         else { obp = &G.pram0[oba & 0x7fff]; obend = G.pram0 + 0x8000; }
+        {   /* scratch (cabinet visualizer): interpolation between two recorded frames. Mode 1 (the other frame) records each
+             * object's matrix by (object, occurrence); mode 2 (the frame drawn) moves each matrix that fraction of the way to
+             * the other frame's, and the cabinet pose mesh (an anchor: Manx TT bakes one mesh per pose, all alike) is drawn
+             * with its vertices blended the same fraction towards the other frame's pose mesh */
+            extern int m2geo_viz_interp; extern float m2geo_viz_t; int m2geo_viz_is_anchor(uint32_t a);
+            extern int m2geo_viz_iocc(uint32_t oba); extern void m2geo_viz_irec(uint32_t oba, int occ, int anc, const float *m);
+            extern const float *m2geo_viz_ifind(uint32_t oba, int occ, int anc, uint32_t *anc_oba);
+            if (m2geo_viz_interp) {
+                int occ = m2geo_viz_iocc(oba), anc = m2geo_viz_is_anchor(oba);
+                if (m2geo_viz_interp == 1) m2geo_viz_irec(oba, occ, anc, G.matrix);
+                else {
+                    uint32_t other = 0;
+                    const float *mj = m2geo_viz_ifind(oba, occ, anc, &other);
+                    if (mj) for (int i = 0; i < 12; i++) G.matrix[i] += (mj[i] - G.matrix[i]) * m2geo_viz_t;
+                    if (anc && other && other != oba && (other & 0x01800000) == 0x00800000 && (oba & 0x01800000) == 0x00800000) {
+                        static uint32_t blend[0x8000];
+                        const uint32_t *a = obp, *b = &S->polygon_rom[other & S->polygon_rom_mask];
+                        float fa, fb;
+                        uint32_t n = 0;
+                        #define BLEND_WORD() do { memcpy(&fa, &a[n], 4); memcpy(&fb, &b[n], 4); fa += (fb - fa) * m2geo_viz_t; memcpy(&blend[n], &fa, 4); n++; } while (0)
+                        for (int i = 0; i < 6; i++) BLEND_WORD();   /* p0, p1 */
+                        for (uint32_t pi = 0; pi < obc && n + 11 < 0x8000 && (a + n) < obend; pi++) {
+                            uint32_t attr = a[n];
+                            if ((attr & 3) == 0 || b[n] != attr) break;   /* the end, or the two meshes differ here */
+                            blend[n++] = attr;
+                            for (int i = 0; i < 9; i++) BLEND_WORD();   /* normal, p2, p3 */
+                        }
+                        #undef BLEND_WORD
+                        blend[n] = 0;
+                        obp = blend; obend = blend + n + 1;
+                    }
+                }
+            }
+        }
         if (obc == 0) obc = 0xfffff;
         cur_bank = (oba & 0x01800000) == 0x00800000 && (oba & 0x7fffff) >= M2GEO_BANK1_WORD;
         {   /* scratch (cabinet visualizer): objects carried by the cabinet bike get an extra camera-space transform */
-            extern int m2geo_viz_n; extern uint32_t m2geo_viz_oba[64]; extern float m2geo_viz_x[12];
+            extern int m2geo_viz_n; extern uint32_t m2geo_viz_oba[512]; extern float m2geo_viz_x[12];
             extern uint32_t m2geo_viz_skip, m2geo_viz_skip2;   /* the visualizer's framing pass: leave this object out */
             int skip_from = (m2geo_viz_skip && (oba == m2geo_viz_skip || oba == m2geo_viz_skip2)) ? F->count : -1;
             int hit = 0; for (int k = 0; k < m2geo_viz_n; k++) if (m2geo_viz_oba[k] == oba) hit = 1;
@@ -563,13 +598,27 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
             for (int pass = 0; pass < 2; pass++) {   /* carried objects: X; then the view turn: every object nearer than maxz */
                 const float *X = pass ? m2geo_viz_view : m2geo_viz_x, *M = G.matrix; float r[12];
                 if (pass == 0 && !hit) continue;
+                if (pass == 1) {   /* the rider's head (on-bike camera): its matrix before the view turn */
+                    extern uint32_t m2geo_viz_head_oba; extern float m2geo_viz_head_m[12]; extern int m2geo_viz_head_have;
+                    if (oba == m2geo_viz_head_oba) { memcpy(m2geo_viz_head_m, G.matrix, sizeof m2geo_viz_head_m); m2geo_viz_head_have = 1; }
+                }
                 if (pass == 1 && !(m2geo_viz_view_on && keep[11] < m2geo_viz_view_maxz)) continue;
                 for (int c = 0; c < 3; c++) for (int i = 0; i < 3; i++) r[c * 3 + i] = X[i] * M[c * 3] + X[3 + i] * M[c * 3 + 1] + X[6 + i] * M[c * 3 + 2];
                 for (int i = 0; i < 3; i++) r[9 + i] = X[i] * M[9] + X[3 + i] * M[10] + X[6 + i] * M[11] + X[9 + i];
                 memcpy(G.matrix, r, sizeof r);
             }
             float anchor_m[12]; memcpy(anchor_m, G.matrix, sizeof anchor_m);   /* the cabinet parts go with this matrix */
+            if (hit) {   /* a carried anchor (Manx TT's cabinet pose): the parts stay where the game drew it, only the view turn */
+                memcpy(anchor_m, keep, sizeof anchor_m);
+                if (m2geo_viz_view_on && keep[11] < m2geo_viz_view_maxz) {
+                    const float *X = m2geo_viz_view, *M = keep;
+                    for (int c = 0; c < 3; c++) for (int i = 0; i < 3; i++) anchor_m[c * 3 + i] = X[i] * M[c * 3] + X[3 + i] * M[c * 3 + 1] + X[6 + i] * M[c * 3 + 2];
+                    for (int i = 0; i < 3; i++) anchor_m[9 + i] = X[i] * M[9] + X[3 + i] * M[10] + X[6 + i] * M[11] + X[9 + i];
+                }
+            }
             if (skip_from >= 0) G.matrix[11] += 1.0e6f;   /* framing pass: drawn far away, past the depth the visualizer measures */
+            { extern uint32_t m2geo_viz_head_oba; extern int m2geo_viz_head_hide;   /* on-bike camera: the head we look out of, left out */
+              if (m2geo_viz_head_hide && oba == m2geo_viz_head_oba) G.matrix[11] += 1.0e6f; }
             { extern int m2video_viz_bg_on;   /* a background colour picked (B): the far backdrop (Motor Raid's, past maxz) left out the same way */
               if (m2video_viz_bg_on && m2geo_viz_view_on && keep[11] >= m2geo_viz_view_maxz) G.matrix[11] += 1.0e6f; }
             {   /* measuring pass (cabinet visualizer): every point of the object, camera space, as parse_object reads them */
@@ -781,7 +830,7 @@ int m2geo_cap_state(const void *g, uint32_t gsize, const void *r, uint32_t rsize
     return 1;
 }
 
-int m2geo_viz_n; uint32_t m2geo_viz_oba[64]; float m2geo_viz_x[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };   /* identity until the visualizer sets it */
+int m2geo_viz_n; uint32_t m2geo_viz_oba[512]; float m2geo_viz_x[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };   /* identity until the visualizer sets it */
 int m2geo_viz_view_on; float m2geo_viz_view[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }, m2geo_viz_view_maxz = 1e30f;
 float m2geo_viz_fx = 1, m2geo_viz_fy = 1;
 void m2geo_viz_focus(float *fx, float *fy) { *fx = m2geo_viz_fx; *fy = m2geo_viz_fy; }   /* focal lengths of the last object nearer than maxz */
@@ -815,4 +864,36 @@ void m2geo_viz_object(const uint32_t *obj, uint32_t count, const uint32_t *end, 
     parse_object(obj, count, 1, 0, end);
     cur_bank = 0;
     memcpy(G.matrix, keep, sizeof keep);
+}
+
+uint32_t m2geo_viz_head_oba; float m2geo_viz_head_m[12]; int m2geo_viz_head_have, m2geo_viz_head_hide;   /* on-bike camera */
+
+/* the visualizer's interpolation between two recorded frames (see the object command) */
+int m2geo_viz_interp; float m2geo_viz_t;
+#define VIZ_IMAX 4096
+static struct { uint32_t oba; int occ; float m[12]; } viz_ient[VIZ_IMAX];
+static int viz_nient, viz_ianc_have;
+static uint32_t viz_ianc_oba; static float viz_ianc_m[12];
+static struct { uint32_t oba; int n; } viz_occ[VIZ_IMAX]; static int viz_nocc;
+void m2geo_viz_interp_begin(int mode, float t)   /* 1: record the other frame; 2: draw this one t of the way to it; 0: off */
+{
+    m2geo_viz_interp = mode; m2geo_viz_t = t; viz_nocc = 0;
+    if (mode == 1) { viz_nient = 0; viz_ianc_have = 0; }
+}
+int m2geo_viz_iocc(uint32_t oba)
+{
+    for (int k = 0; k < viz_nocc; k++) if (viz_occ[k].oba == oba) return ++viz_occ[k].n;
+    if (viz_nocc < VIZ_IMAX) { viz_occ[viz_nocc].oba = oba; viz_occ[viz_nocc++].n = 0; }
+    return 0;
+}
+void m2geo_viz_irec(uint32_t oba, int occ, int anc, const float *m)
+{
+    if (anc) { if (!viz_ianc_have) { viz_ianc_have = 1; viz_ianc_oba = oba; memcpy(viz_ianc_m, m, sizeof viz_ianc_m); } return; }
+    if (viz_nient < VIZ_IMAX) { viz_ient[viz_nient].oba = oba; viz_ient[viz_nient].occ = occ; memcpy(viz_ient[viz_nient].m, m, 48); viz_nient++; }
+}
+const float *m2geo_viz_ifind(uint32_t oba, int occ, int anc, uint32_t *anc_oba)
+{
+    if (anc) { if (!viz_ianc_have) return NULL; *anc_oba = viz_ianc_oba; return viz_ianc_m; }
+    for (int k = 0; k < viz_nient; k++) if (viz_ient[k].oba == oba && viz_ient[k].occ == occ) return viz_ient[k].m;
+    return NULL;
 }

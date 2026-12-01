@@ -51,7 +51,10 @@ static float ramp(float v, int up, int down, float lo, float hi, float step)
 
 void input_update(HWND window)
 {
-    int focus = GetForegroundWindow() == window;
+    /* focus: this window, or a DX cabinet visualizer showing this game on its cabinet screen (src/main_win.c) */
+    extern HWND cabscreen_input_window(void);
+    HWND fg = GetForegroundWindow();
+    int focus = fg == window || (fg && fg == cabscreen_input_window());
     int kb = focus;
     uint8_t in0 = 0xff, in1 = 0xff;
     int coin = 0, start = 0, test = 0, service = 0, punch = 0, kick = 0;
@@ -153,7 +156,9 @@ void input_update(HWND window)
 unsigned input_nav(HWND window)
 {
     unsigned b = 0;
-    if (GetForegroundWindow() != window) return 0;
+    extern HWND cabscreen_input_window(void);
+    HWND fg = GetForegroundWindow();
+    if (fg != window && !(fg && fg == cabscreen_input_window())) return 0;   /* also a DX cabinet visualizer showing this game */
     if (key(VK_UP) || key('W')) b |= NAV_UP;
     if (key(VK_DOWN) || key('S')) b |= NAV_DOWN;
     if (key(VK_LEFT) || key('A')) b |= NAV_LEFT;

@@ -9,10 +9,15 @@ Scale and place (user's choice, 2026-11-30: the handlebars): the drawing's grip 
 one scale = the game's grip span / the drawing's grip span (all three axes; the drawings' pixels are square).
 
 Output: one line per quad, game-model (anchor object) space:
-  material  nx ny nz  x0 y0 z0  x1 y1 z1  x2 y2 z2  x3 y3 z3  u0 v0 u1 v1 u2 v2 u3 v3
-material 0 cabinet body, 1 screen surround (black), 2 the screen (u, v 0..1 from its top left, as the player sees it);
+  kind a b c d  nx ny nz  x0 y0 z0  x1 y1 z1  x2 y2 z2  x3 y3 z3  u0 v0 u1 v1 u2 v2 u3 v3
+kind (low 4 bits; bits 4-8: the polygon's distance coefficient, attr bits 27-31) 0 flat colour: a b c = the photo's colour (8-bit; the visualizer uses the game palette's nearest polygon colour);
+kind 1 the game's own texture: a b c d = its texture header, u v = texels / 512; kind 2 panel art (art.py atlas,
+u v 0..1 of the atlas); kind 3 the screen (u, v 0..1 from its top left, as the player sees it); kind 4 the screen
+surround (the palette's darkest colour). Panel colours and art: read off the cabinet photos (art.py);
 normals point INTO the solid (the Model 2 polygon data convention, as the game's own base model stores them)."""
 import sys, math
+sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
+import art
 
 GAMES = {
     # drawing px: X right (player's right) from the centre line, D rearward (side-view image y), H up from the floor
@@ -95,23 +100,24 @@ def face(poly3, inside, mat, uvfn=None):
                 quads.append((mat, q, uvfn, n))
     return n
 
-def box(x0, x1, h0, h1, d0, d1, mat=0, skip=()):
+def box(x0, x1, h0, h1, d0, d1, mat=0, skip=(), mats=None):
     inside = ((x0 + x1) / 2, (h0 + h1) / 2, (d0 + d1) / 2)
     F = {'left': [(x0, h0, d0), (x0, h1, d0), (x0, h1, d1), (x0, h0, d1)], 'right': [(x1, h0, d0), (x1, h1, d0), (x1, h1, d1), (x1, h0, d1)],
          'bottom': [(x0, h0, d0), (x1, h0, d0), (x1, h0, d1), (x0, h0, d1)], 'top': [(x0, h1, d0), (x1, h1, d0), (x1, h1, d1), (x0, h1, d1)],
          'front': [(x0, h0, d0), (x1, h0, d0), (x1, h1, d0), (x0, h1, d0)], 'back': [(x0, h0, d1), (x1, h0, d1), (x1, h1, d1), (x0, h1, d1)]}
     # 'front' = smaller D (toward the screen side of the machine), 'back' = larger D (toward the rider)
     for name, f in F.items():
-        if name not in skip: face(f, inside, mat)
+        if name not in skip: face(f, inside, *(mats.get(name, (mat, None)) if mats else (mat, None)))
 
-def prism_x(prof, x0, x1, mat=0):
+def prism_x(prof, x0, x1, mat=0, ends=None, edges=None):
     """side profile [(D, H)] (convex) extruded across X x0..x1"""
     cd = sum(p[0] for p in prof) / len(prof); ch = sum(p[1] for p in prof) / len(prof)
     inside = ((x0 + x1) / 2, ch, cd)
-    face([(x0, h, d) for d, h in prof], inside, mat); face([(x1, h, d) for d, h in prof], inside, mat)
+    e0, e1 = ends if ends else ((mat, None), (mat, None))
+    face([(x0, h, d) for d, h in prof], inside, *e0); face([(x1, h, d) for d, h in prof], inside, *e1)
     for i in range(len(prof)):
         (da, ha), (db, hb) = prof[i], prof[(i + 1) % len(prof)]
-        face([(x0, ha, da), (x1, ha, da), (x1, hb, db), (x0, hb, db)], inside, mat)
+        face([(x0, ha, da), (x1, ha, da), (x1, hb, db), (x0, hb, db)], inside, *(edges[i] if edges else (mat, None)))
 
 def prism_h(outline, h0, h1, mat=0):
     """plan outline [(X, D)] (convex) extruded from H h0 to h1"""
@@ -122,9 +128,81 @@ def prism_h(outline, h0, h1, mat=0):
         (xa, da), (xb, db) = outline[i], outline[(i + 1) % len(outline)]
         face([(xa, h0, da), (xb, h0, db), (xb, h1, db), (xa, h1, da)], inside, mat)
 
+# --- materials (art.py: colours and panel art read off the cabinet photos) ---------------------------------------
+MANX = game == 'manxtt'
+def flat(rgb): return (0,) + tuple(rgb) + (0,)
+SCREEN, SURROUND, ART = (3, 0, 0, 0, 0), (4, 0, 0, 0, 0), (2, 0, 0, 0, 0)
+BLACK, SILVER = flat(art.BLACK), flat(art.SILVER)
+BODY = BLACK                                            # both photos: black PTV, coin tower and (Manx TT) rear base
+BASE = (1, 0x00c0, 0, 0, 0x2740) if MANX else flat(art.BLUE)   # Manx TT: the game's own base slab colour (its header,
+                                                        # flat colour 0x9d; the user's choice); Motor Raid: blue as in its photo
+BB_END = SILVER if MANX else BLACK
+def region_uv(reg, u, v):
+    x, y, w, h = art.REG[reg]
+    return ((x + u * w) / art.AW, (y + v * h) / art.AH)
+def panel(reg, ufn, vfn):
+    """art region over a face: u, v (0..1 of the panel) from the drawing point"""
+    return (ART, lambda p: region_uv(reg, min(max(ufn(p), 0.0), 1.0), min(max(vfn(p), 0.0), 1.0)))
+def fixed_uv(uvs):
+    """uv per corner in order (a decal quad, not tiled)"""
+    it = {'i': 0}
+    def f(p):
+        r = uvs[it['i'] % 4]; it['i'] += 1; return r
+    return f
+
 # --- PTV body, with the screen opening in its front -------------------------------------------------------------
 t = G['ptv']; X0, X1 = px(t['x'][0]), px(t['x'][1]); H0, H1 = ph(t['h'][0]), ph(t['h'][1]); Db, Df = t['d']
-box(X0, X1, H0, H1, Db, Df, skip=('back',))     # 'back' (larger D) is the player-facing front of the PTV: built below
+# side panels: u 0 at the player's end (Df), v 0 at the top; the left side shows the same picture the right way round
+# from its own side (its lettering reads), so its u runs the other way
+side_r = panel('ptv_side', lambda p: (Df - p[2]) / (Df - Db), lambda p: (H1 - p[1]) / (H1 - H0))
+side_l = panel('ptv_side', lambda p: (p[2] - Db) / (Df - Db), lambda p: (H1 - p[1]) / (H1 - H0))
+box(X0, X1, H0, H1, Db, Df, mat=None, skip=('back', 'left', 'right'))
+# sponsors on the PTV sides (Manx TT photo: a column of sponsor logos in the red sweep): the game's own textures
+# (always-loaded texture block 0; headers as the game draws them), set into holes in the side panel (in its plane, no
+# overlap: a decal laid over the panel fought it for depth). Rectangles in (D, H).
+holes = []
+if game == 'manxtt':
+    # last number: the distance coefficient (attr bits 27-31, the texture detail) the game draws each with, the most
+    # common in a Laxey Coast race capture (Castrol: 3 and 4 equally often)
+    SPONSORS = [((0x4002, 0x0000, 0x0b08, 0x4880), 128, 32, 4),   # Castrol
+                ((0x4002, 0x0000, 0x0a80, 0x4880), 128, 32, 3),   # HONDA
+                ((0x400a, 0x0000, 0x0b50, 0x4840), 128, 64, 4),   # HRC
+                ((0x4002, 0x0000, 0x0a2c, 0x4840), 128, 32, 3),   # MICHELIN
+                ((0x400a, 0x0000, 0x0b4c, 0x4840), 128, 64, 4)]   # DUKE
+    Dd, Hd = Df - Db, H1 - H0
+    v = 0.45
+    for th, tw, tht, coef in SPONSORS:
+        wd = 0.36 * Dd; hd = wd * tht / tw; uc = 0.27
+        ht, hb = H1 - v * Hd, H1 - v * Hd - hd
+        holes.append((th, tw, tht, coef, uc, wd, ht, hb))
+        v += (hd + 1.5) / Hd
+def cut(rects, hole):
+    """axis-aligned rectangles (d0, d1, h0, h1) minus one hole"""
+    out = []
+    a0, a1, b0, b1 = hole
+    for d0, d1, h0, h1 in rects:
+        if a1 <= d0 or a0 >= d1 or b1 <= h0 or b0 >= h1:
+            out.append((d0, d1, h0, h1)); continue
+        if h1 > b1: out.append((d0, d1, b1, h1))
+        if h0 < b0: out.append((d0, d1, h0, b0))
+        m0, m1 = max(h0, b0), min(h1, b1)
+        if d0 < a0: out.append((d0, a0, m0, m1))
+        if d1 > a1: out.append((a1, d1, m0, m1))
+    return out
+pin = ((X0 + X1) / 2, (H0 + H1) / 2, (Db + Df) / 2)
+for side, Xs, mat in (('r', X1, side_r), ('l', X0, side_l)):
+    rects = [(Db, Df, H0, H1)]
+    for th, tw, tht, coef, uc, wd, ht, hb in holes:
+        dc = Df - uc * (Df - Db) if side == 'r' else Db + uc * (Df - Db)
+        rects = cut(rects, (dc - wd / 2, dc + wd / 2, hb, ht))
+        if side == 'r':   # seen from the right, the player's end (larger D) is the logo's left
+            q = [(Xs, ht, dc + wd / 2), (Xs, ht, dc - wd / 2), (Xs, hb, dc - wd / 2), (Xs, hb, dc + wd / 2)]
+        else:
+            q = [(Xs, ht, dc - wd / 2), (Xs, ht, dc + wd / 2), (Xs, hb, dc + wd / 2), (Xs, hb, dc - wd / 2)]
+        uvs = [(0.0, 0.0), (tw / 512.0, 0.0), (tw / 512.0, tht / 512.0), (0.0, tht / 512.0)]
+        quads.append(((1 | coef << 4,) + th, q, fixed_uv(uvs), (-1.0 if side == 'r' else 1.0, 0.0, 0.0)))
+    for d0, d1, h0, h1 in rects:
+        face([(Xs, h0, d0), (Xs, h1, d0), (Xs, h1, d1), (Xs, h0, d1)], pin, *mat)
 W, Hh = X1 - X0, H1 - H0
 mx0, mx1 = X0 + W * MASK_U[0], X0 + W * MASK_U[1]; mh0, mh1 = H0 + Hh * MASK_V[0], H0 + Hh * MASK_V[1]
 sx0, sx1 = X0 + W * SCR_U[0], X0 + W * SCR_U[1]; sh0, sh1 = H0 + Hh * SCR_V[0], H0 + Hh * SCR_V[1]
@@ -137,42 +215,52 @@ if px(fc['x'][0]) <= X0 + 1 and px(fc['x'][1]) >= X1 - 1 and abs(min(d for d, h 
     Hc = max(ph(h) for d, h in fc['prof'])
 for f in ([(X0, Hc, Df), (mx0, Hc, Df), (mx0, H1, Df), (X0, H1, Df)], [(mx1, Hc, Df), (X1, Hc, Df), (X1, H1, Df), (mx1, H1, Df)],
           [(mx0, Hc, Df), (mx1, Hc, Df), (mx1, mh0, Df), (mx0, mh0, Df)]):
-    face(f, inside, 0)
-if mh1 < H1: face([(mx0, mh1, Df), (mx1, mh1, Df), (mx1, H1, Df), (mx0, H1, Df)], inside, 0)
+    face(f, inside, BODY)
+if mh1 < H1: face([(mx0, mh1, Df), (mx1, mh1, Df), (mx1, H1, Df), (mx0, H1, Df)], inside, BODY)
 # the opening's sides, front edge to the mask plane (the material is outside the opening)
 mh, mx, md = (mh0 + mh1) / 2, (mx0 + mx1) / 2, (Df + Dm) / 2
-face([(mx0, mh0, Df), (mx0, mh1, Df), (mx0, mh1, Dm), (mx0, mh0, Dm)], (mx0 - 1, mh, md), 0)
-face([(mx1, mh0, Df), (mx1, mh1, Df), (mx1, mh1, Dm), (mx1, mh0, Dm)], (mx1 + 1, mh, md), 0)
-face([(mx0, mh0, Df), (mx1, mh0, Df), (mx1, mh0, Dm), (mx0, mh0, Dm)], (mx, mh0 - 1, md), 0)
-face([(mx0, mh1, Df), (mx1, mh1, Df), (mx1, mh1, Dm), (mx0, mh1, Dm)], (mx, mh1 + 1, md), 0)
+face([(mx0, mh0, Df), (mx0, mh1, Df), (mx0, mh1, Dm), (mx0, mh0, Dm)], (mx0 - 1, mh, md), BODY)
+face([(mx1, mh0, Df), (mx1, mh1, Df), (mx1, mh1, Dm), (mx1, mh0, Dm)], (mx1 + 1, mh, md), BODY)
+face([(mx0, mh0, Df), (mx1, mh0, Df), (mx1, mh0, Dm), (mx0, mh0, Dm)], (mx, mh0 - 1, md), BODY)
+face([(mx0, mh1, Df), (mx1, mh1, Df), (mx1, mh1, Dm), (mx0, mh1, Dm)], (mx, mh1 + 1, md), BODY)
 # the black surround (mask) and the screen, both on the mask plane, facing the player (+D)
 back = ((mx0 + mx1) / 2, (mh0 + mh1) / 2, Dm - 10.0)
 for f in ([(mx0, mh0, Dm), (sx0, mh0, Dm), (sx0, mh1, Dm), (mx0, mh1, Dm)], [(sx1, mh0, Dm), (mx1, mh0, Dm), (mx1, mh1, Dm), (sx1, mh1, Dm)],
           [(sx0, mh0, Dm), (sx1, mh0, Dm), (sx1, sh0, Dm), (sx0, sh0, Dm)], [(sx0, sh1, Dm), (sx1, sh1, Dm), (sx1, mh1, Dm), (sx0, mh1, Dm)]):
-    face(f, back, 1)
-face([(sx0, sh0, Dm), (sx1, sh0, Dm), (sx1, sh1, Dm), (sx0, sh1, Dm)], back, 2,
+    face(f, back, SURROUND)
+face([(sx0, sh0, Dm), (sx1, sh0, Dm), (sx1, sh1, Dm), (sx0, sh1, Dm)], back, SCREEN,
      uvfn=lambda p: ((p[0] - sx0) / (sx1 - sx0), (sh1 - p[1]) / (sh1 - sh0)))
 # --- billboard: side profile across the PTV's width -------------------------------------------------------------
-prism_x([(d, ph(h)) for d, h in G['billboard']], X0, X1)
+bp = [(d, ph(h)) for d, h in G['billboard']]
+bH0, bH1 = bp[3][1], bp[2][1]                       # its player-facing face: from the lip up to the top
+bb = panel('bb_front', lambda p: (p[0] - X0) / (X1 - X0), lambda p: (bH1 - p[1]) / (bH1 - bH0))
+lip = panel('bb_lip', lambda p: (p[0] - X0) / (X1 - X0), lambda p: (bp[3][0] - p[2]) / (bp[3][0] - bp[4][0]))
+prism_x(bp, X0, X1, ends=((BB_END, None), (BB_END, None)), edges=[(BB_END, None), (BB_END, None), bb, lip, (BLACK, None)])
 # --- front cabinet -----------------------------------------------------------------------------------------------
-f = G['front']; prism_x([(d, ph(h)) for d, h in f['prof']], px(f['x'][0]), px(f['x'][1]))
+f = G['front']; fp = [(d, ph(h)) for d, h in f['prof']]; fx0, fx1 = px(f['x'][0]), px(f['x'][1])
+fd0, fd1 = min(d for d, h in fp), max(d for d, h in fp); fh0, fh1 = min(h for d, h in fp), max(h for d, h in fp)
+fs_r = panel('fc_side', lambda p: (fd1 - p[2]) / (fd1 - fd0), lambda p: (fh1 - p[1]) / (fh1 - fh0))
+fs_l = panel('fc_side', lambda p: (p[2] - fd0) / (fd1 - fd0), lambda p: (fh1 - p[1]) / (fh1 - fh0))
+ftop = panel('fc_top', lambda p: (p[0] - fx0) / (fx1 - fx0), lambda p: (fp[3][0] - p[2]) / (fp[3][0] - fp[4][0]))
+prism_x(fp, fx0, fx1, ends=(fs_l, fs_r), edges=[(BLACK, None), (BLACK, None), (BLACK, None), ftop, (BLACK, None)])
 # --- coin chute tower ----------------------------------------------------------------------------------------------
 c = G['coin']; pl = c.get('plan_d', False)
-box(px(c['x'][0]), px(c['x'][1]), ph(c['h'][0]), ph(c['h'][1]), pd(c['d'][0], pl), pd(c['d'][1], pl))
+box(px(c['x'][0]), px(c['x'][1]), ph(c['h'][0]), ph(c['h'][1]), pd(c['d'][0], pl), pd(c['d'][1], pl), mat=BODY)
 # --- rear base ---------------------------------------------------------------------------------------------------
 for key in ('base_front', 'base_mid'):
     if key in G:
         b = G[key]; pl = b.get('plan_d', False)
-        box(px(b['x'][0]), px(b['x'][1]), ph(b['h'][0]), ph(b['h'][1]), pd(b['d'][0], pl), pd(b['d'][1], pl))
+        box(px(b['x'][0]), px(b['x'][1]), ph(b['h'][0]), ph(b['h'][1]), pd(b['d'][0], pl), pd(b['d'][1], pl), mat=BASE)
 b = G['base_rear']; pl = b.get('plan_d', False)
-prism_h([(px(x), pd(d, pl)) for x, d in b['outline']], ph(b['h'][0]), ph(b['h'][1]))
+prism_h([(px(x), pd(d, pl)) for x, d in b['outline']], ph(b['h'][0]), ph(b['h'][1]), mat=BASE)
 
 with open(out, 'w') as o:
     o.write('# %s cabinet: %d quads (cabparts.py)\n' % (game, len(quads)))
     for mat, q, uvfn, n in quads:
+        mat = mat if mat is not None else BODY
         g = [P(*p) for p in q]
         gn = (n[0], n[1], -n[2])                    # X -> x, H -> y, D -> -z (all scaled by k)
         uv = [uvfn(p) if uvfn else (0.0, 0.0) for p in q]
-        o.write('%d %s %s %s\n' % (mat, ' '.join('%.5f' % v for v in gn), ' '.join('%.5f %.5f %.5f' % p for p in g),
-                                    ' '.join('%.5f %.5f' % t for t in uv)))
+        o.write('%d %d %d %d %d %s %s %s\n' % (tuple(mat) + (' '.join('%.5f' % v for v in gn), ' '.join('%.5f %.5f %.5f' % p for p in g),
+                                                ' '.join('%.6f %.6f' % t for t in uv))))
 print(game, len(quads), 'quads')

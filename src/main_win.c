@@ -210,26 +210,54 @@ static void script_inputs(void)
 /* DX cabinet visualizer (work/export/dx_cabinet/visualizer): while one is open it holds the shared memory
  * "Local\M2CabScreen_<tag>" and writes its tick count there; each frame then goes there at native size for the
  * cabinet model's screen. Layout: u32 sequence (odd while writing), width, height, process id, visualizer tick, then
- * bottom-up BGRA rows. --hidden starts the game with no window shown (the visualizer's own copy). */
+ * bottom-up BGRA rows. Word 5: the visualizer's window, whose focus counts as this game's (src/platform/input_win.c). --hidden starts the game with no window shown (the visualizer's own copy). */
 static int hidden;
 #define CABSCREEN_BYTES (32 + 2048 * 384 * 4)
+static HWND cabscreen_input;   /* the visualizer's window (header word 5): this game takes input while it has focus */
+HWND cabscreen_input_window(void) { return cabscreen_input; }
+static HANDLE cabscreen_map;
+static uint8_t *cabscreen_view;
+/* the settings menu (src/ui/menu.c) is drawn over the window, not the game's picture: while it is open the window's
+ * back buffer goes to the visualizer instead, scaled to the game's 384 lines */
+void cabscreen_publish_window(int w, int h)
+{
+    if (!cabscreen_view || w <= 0 || h <= 0) return;
+    volatile uint32_t *hd = (volatile uint32_t *)cabscreen_view;
+    static uint8_t *px; static size_t cap;
+    if ((size_t)w * h * 4 > cap) { cap = (size_t)w * h * 4; free(px); px = malloc(cap); }
+    glPixelStorei(GL_PACK_ALIGNMENT, 4); glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, w, h, 0x80E1 /* GL_BGRA */, GL_UNSIGNED_BYTE, px);
+    int ow = (int)((double)w * 384 / h + 0.5), oh = 384;
+    if (ow > 2048) ow = 2048;
+    uint32_t seq = hd[0] | 1;
+    hd[0] = seq;
+    MemoryBarrier();
+    uint32_t *o = (uint32_t *)(cabscreen_view + 32);
+    for (int y = 0; y < oh; y++) for (int x = 0; x < ow; x++) o[y * ow + x] = ((uint32_t *)px)[(y * h / oh) * w + x * w / ow];
+    hd[1] = (uint32_t)ow; hd[2] = (uint32_t)oh; hd[3] = GetCurrentProcessId();
+    MemoryBarrier();
+    hd[0] = seq + 1;
+}
 static void cabscreen_publish(void)
 {
-    static HANDLE map;
-    static uint8_t *view;
+    HANDLE map = cabscreen_map;
+    uint8_t *view = cabscreen_view;
     static unsigned probe;
+    cabscreen_input = NULL;
     if (!view) {
         if (probe++ % 60) return;   /* look for a visualizer about once a second */
         map = OpenFileMappingA(FILE_MAP_WRITE | FILE_MAP_READ, FALSE, "Local\\M2CabScreen_" GAME_TAG);
         if (!map) return;
         view = MapViewOfFile(map, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, CABSCREEN_BYTES);
         if (!view) { CloseHandle(map); map = NULL; return; }
+        cabscreen_map = map; cabscreen_view = view;
     }
     volatile uint32_t *hd = (volatile uint32_t *)view;
     if (GetTickCount() - hd[4] > 3000) {   /* the visualizer has gone */
-        UnmapViewOfFile(view); CloseHandle(map); view = NULL; map = NULL;
+        UnmapViewOfFile(view); CloseHandle(map); cabscreen_view = NULL; cabscreen_map = NULL;
         return;
     }
+    cabscreen_input = (HWND)(uintptr_t)hd[5];   /* 0 while its options menu is open */
     int w, h;
     uint32_t seq = hd[0] | 1;
     hd[0] = seq;
