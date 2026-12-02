@@ -82,6 +82,7 @@ static void mat_mul(float *o, const float *a, const float *b)   /* o = a after b
 
 /* the view correction from the head's matrix H (q = A p + t, model to camera): camera space to head space */
 int m2geo_rider_motion;   /* the player rider's motion (0x579670), set by the game patch with m2geo_onboard_frame */
+int m2geo_rider_blend;    /* its blend step (0x57967C: 1-7 blending into the motion, 8 done), same patch */
 int m2geo_head_correction(float *c, const float *h)
 {
     /* The head is taken relative to the bike body (O = B^-1 H), smoothed there (HEAD SMOOTHING: each frame the
@@ -101,7 +102,8 @@ int m2geo_head_correction(float *c, const float *h)
         for (int i = 0; i < 3; i++) o[3 * j + i] = b[3 * i] * h[3 * j] + b[3 * i + 1] * h[3 * j + 1] + b[3 * i + 2] * h[3 * j + 2];
     float d[3] = { h[9] - b[9], h[10] - b[10], h[11] - b[11] };
     for (int i = 0; i < 3; i++) o[9 + i] = b[3 * i] * d[0] + b[3 * i + 1] * d[1] + b[3 * i + 2] * d[2];
-    if (head_gap) memcpy(sm, o, sizeof sm);
+    const int gap = head_gap;
+    if (gap) memcpy(sm, o, sizeof sm);
     else for (int i = 0; i < 12; i++) sm[i] += k * (o[i] - sm[i]);
     head_gap = 0;
     for (int j = 0; j < 3; j++) for (int i = 0; i < 3; i++) s3[i][j] = sm[3 * j + i];
@@ -116,10 +118,66 @@ int m2geo_head_correction(float *c, const float *h)
     /* the view's turn in the bike's frame: the head's pose times the riding pose's inverse; the start: none */
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) rv[i][j] = m2geo_rider_motion == 12 ? (i == j) : s3[i][0] * ride[j][0] + s3[i][1] * ride[j][1] + s3[i][2] * ride[j][2];
+    /* The tuck (motion 1, riding straight) lowers the head against the bike (measured: height 7.28 against 7.95 and
+     * 8.23 leaning in motions 3 and 6, pitch 1.5 degrees against 4.3 and 7.7) and tucks between corners are short
+     * (a median 22 frames), which made the view bob. The view's height (y, z against the bike) and pitch keep their
+     * value from before the tuck for its first 60 frames (1 s, the user's choice) and, when the tuck ends sooner,
+     * until the game's blend out of it is done (step 0x57967C back at 8). Otherwise they follow the head heavily
+     * damped (each frame 2% of the way, about 0.8 s to two thirds: the user's choice), so the tuck going down and
+     * up is slow. Roll and turn always follow the head with HEAD SMOOTHING. */
+    static float hs[3];   /* the held pitch (radians), y, z */
+    static int tuck_frames, release;
+    float f0 = rv[0][2], f1 = rv[1][2], f2 = rv[2][2];   /* the view's forward axis in the bike's frame */
+    const float now[3] = { atan2f(f1, sqrtf(f0 * f0 + f2 * f2)), sm[10], sm[11] };
+    tuck_frames = m2geo_rider_motion == 1 && !gap ? tuck_frames + 1 : 0;
+    if (tuck_frames > 60) release = 0;
+    else if (tuck_frames > 0) release = 1;
+    else if (m2geo_rider_blend >= 8) release = 0;
+    const int hold = !gap && (tuck_frames > 0 ? tuck_frames <= 60 : release);
+    if (gap) memcpy(hs, now, sizeof hs);
+    else if (!hold) for (int i = 0; i < 3; i++) hs[i] += 0.02f * (now[i] - hs[i]);
+    float ty = sm[10], tz = sm[11];
+    if (hs[0] != now[0] || hs[1] != now[1] || hs[2] != now[2]) {
+        /* the pitch: every axis turned about the level axis across the forward one (bike y x forward), which keeps
+         * the turn and the roll around the forward axis */
+        float ax[3] = { f2, 0.0f, -f0 }, l = sqrtf(f2 * f2 + f0 * f0);
+        if (l > 1e-6f) {
+            ax[0] /= l; ax[2] /= l;
+            const float an = now[0] - hs[0], ca = cosf(an), sa = sinf(an);
+            for (int j = 0; j < 3; j++) {
+                const float v[3] = { rv[0][j], rv[1][j], rv[2][j] };
+                const float cr[3] = { ax[1] * v[2] - ax[2] * v[1], ax[2] * v[0] - ax[0] * v[2], ax[0] * v[1] - ax[1] * v[0] };
+                const float dp = ax[0] * v[0] + ax[1] * v[1] + ax[2] * v[2];
+                for (int i = 0; i < 3; i++) rv[i][j] = v[i] * ca + cr[i] * sa + ax[i] * dp * (1.0f - ca);
+            }
+        }
+        ty = hs[1]; tz = hs[2];
+    }
+    {   /* roll damped (each frame 8% of the way, about 0.2 s to two thirds: the user's choice; the lean measured up to
+         * about 39 degrees against the bike): the roll is the up axis's angle around the forward one from level
+         * (bike y square to forward); every axis is turned around the forward axis by the damped minus the real roll */
+        static float rs;
+        const float fw[3] = { rv[0][2], rv[1][2], rv[2][2] };
+        float lv[3] = { -fw[0] * fw[1], 1.0f - fw[1] * fw[1], -fw[2] * fw[1] }, ll = sqrtf(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]);
+        if (ll > 1e-6f) {
+            for (int i = 0; i < 3; i++) lv[i] /= ll;
+            const float sd[3] = { fw[1] * lv[2] - fw[2] * lv[1], fw[2] * lv[0] - fw[0] * lv[2], fw[0] * lv[1] - fw[1] * lv[0] };
+            const float roll = atan2f(rv[0][1] * sd[0] + rv[1][1] * sd[1] + rv[2][1] * sd[2], rv[0][1] * lv[0] + rv[1][1] * lv[1] + rv[2][1] * lv[2]);
+            if (gap) rs = roll;
+            else rs += 0.08f * remainderf(roll - rs, 6.2831853f);
+            const float an = remainderf(rs - roll, 6.2831853f), ca = cosf(an), sa = sinf(an);
+            for (int j = 0; j < 3; j++) {
+                const float v[3] = { rv[0][j], rv[1][j], rv[2][j] };
+                const float cr[3] = { fw[1] * v[2] - fw[2] * v[1], fw[2] * v[0] - fw[0] * v[2], fw[0] * v[1] - fw[1] * v[0] };
+                const float dp = fw[0] * v[0] + fw[1] * v[1] + fw[2] * v[2];
+                for (int i = 0; i < 3; i++) rv[i][j] = v[i] * ca + cr[i] * sa + fw[i] * dp * (1.0f - ca);
+            }
+        }
+    }
     /* in camera space: A = B's rotation times that, at B (head place) */
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) a[i][j] = b[i] * rv[0][j] + b[3 + i] * rv[1][j] + b[6 + i] * rv[2][j];
-    for (int i = 0; i < 3; i++) t[i] = b[i] * sm[9] + b[3 + i] * sm[10] + b[6 + i] * sm[11] + b[9 + i];
+    for (int i = 0; i < 3; i++) t[i] = b[i] * sm[9] + b[3 + i] * ty + b[6 + i] * tz + b[9 + i];
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) r[i][j] = a[j][i];   /* the view: A^T (q - t) */
     /* tilted up by HEAD TILT degrees: camera y is up (the window's top clip plane is at viewport[3]),
      * so y' = cos y - sin z, z' = sin y + cos z */
@@ -259,6 +317,12 @@ static void process_polygon(int nv, uint32_t attr)
         memcpy(a, v, sizeof(PV) * (size_t)nv);
         for (int pl = 0; pl < 4; pl++) {
             n = clip_polygon(a, n, b, R.clip[R.center_sel][pl]);
+            memcpy(a, b, sizeof(PV) * (size_t)n);
+        }
+        if (head_corr_on && !hud_win && n > 2) {   /* HEAD CAMERA: a near plane 0.75 units in front of the eye (the user's
+                                                    * choice), so the rider's own body close to it is cut, not drawn huge */
+            const Plane near_pl = { { 0.0f, 0.0f, 1.0f }, 0.75f };
+            n = clip_polygon(a, n, b, near_pl);
             memcpy(a, b, sizeof(PV) * (size_t)n);
         }
         if (n > 2) {
