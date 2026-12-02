@@ -3,12 +3,12 @@
  * recorded frame is shown (the frame whose measured cabinet tilt is nearest the lean).
  *
  * Physics: Manx TT DX -- src/board/cabinet.c (the build's own motorised bike: motor level 0..14 from the game,
- * light / medium / heavy motor); Motor Raid DX -- src/platform/input_win.c's model (constant centring force).
+ * motor torque 8-25 N.m, rider weight, gyroscopic mode at the game's speed); Motor Raid DX -- src/platform/input_win.c's model (constant centring force).
  *
  * usage: cabviz_<game>.exe <capture .cab> <tilt .txt> <rom folder> [game exe]
  *   game exe: motoraid_dx.exe / manx_dx.exe; its picture goes on the cabinet model's screen. With none running, the
  *   visualizer starts this one with its window hidden (and closes it on exit).
- * keys: Left/Right or A/D (or pad stick) lean    Up/Down motor level (Manx)    1/2/3 light/medium/heavy (Manx)
+ * keys: Left/Right or A/D (or pad stick) lean    Page Up/Down motor level (Manx)    7/8 motor torque down/up (Manx)
  *       mouse drag (left button) or pad right stick: turn the cabinet and rider round
  *       L lock (motor holds the bike centred)    P play the recorded sequence as the game showed it    T 2D layer
  *       S the cabinet screen: the game's picture on / off
@@ -33,7 +33,7 @@ void m2geo_viz_focus(float *fx, float *fy);
 #ifdef CAB_MANX
 float cabinet_step(float stick, float dt);
 void cabinet_command(uint8_t raw);
-void cabinet_set_motor(const char *s);
+void cabinet_set_motor_nm(float nm), cabinet_set_rider_kg(float kg), cabinet_set_gyro(int on), cabinet_set_speed(float ms);
 #define GAME "Manx TT DX"
 #define RIGHT_TILT 1.0f    /* measured (side.py): a positive cabinet tilt leans the bike to the rider's right */
 /* on-bike camera: the rider's head = the highest of the rider's parts (caller 5b70c) at the upright frame (1012),
@@ -490,9 +490,9 @@ int main(int argc, char **argv)
     int screen_on = 1;                                     /* the cabinet screen shows the game (S) */
     DWORD started = GetTickCount(); int launched = 0;
     float shown_want = 0;
-    const char *motor = "medium";
+    int motor_nm = 8, rider_lb = 145, gyro = 0;   /* as the game's menu starts (src/ui/menu.c) */
 #ifdef CAB_MANX
-    cabinet_set_motor(motor);
+    cabinet_set_motor_nm((float)motor_nm); cabinet_set_rider_kg(rider_lb * 0.45359237f); cabinet_set_gyro(gyro);
     cabinet_command(0x3e);                                  /* game start: bike free */
     cabinet_command((uint8_t)(0xff - (0x11 + level)));      /* motor level */
 #endif
@@ -531,9 +531,9 @@ int main(int argc, char **argv)
         }
         /* the F6 menu: up/down pick a row, left/right (or enter) change it */
 #ifdef CAB_MANX
-        enum { M_CAM, M_ZOOM, M_SCREEN, M_2D, M_BG, M_LOCK, M_PLAY, M_MOTOR, M_LEVEL, M_RESET, M_CLOSE, M_N };
+        enum { M_CAM, M_ZOOM, M_SCREEN, M_2D, M_BG, M_LOCK, M_PLAY, M_MOTOR, M_WEIGHT, M_GYRO, M_LEVEL, M_RESET, M_CLOSE, M_N };
 #else
-        enum { M_CAM, M_ZOOM, M_SCREEN, M_2D, M_BG, M_LOCK, M_PLAY, M_RESET, M_CLOSE, M_N, M_MOTOR = 100, M_LEVEL = 101 };
+        enum { M_CAM, M_ZOOM, M_SCREEN, M_2D, M_BG, M_LOCK, M_PLAY, M_RESET, M_CLOSE, M_N, M_MOTOR = 100, M_LEVEL = 101, M_WEIGHT = 102, M_GYRO = 103 };
 #endif
         static int menu_sel;
         if (menu_open) {
@@ -550,7 +550,9 @@ int main(int argc, char **argv)
             case M_LOCK: locked = !locked; break;
             case M_PLAY: play = !play; play_i = 0; break;
 #ifdef CAB_MANX
-            case M_MOTOR: motor = !strcmp(motor, "light") ? (d > 0 ? "medium" : "heavy") : !strcmp(motor, "medium") ? (d > 0 ? "heavy" : "light") : (d > 0 ? "light" : "medium"); break;
+            case M_MOTOR: motor_nm += d; if (motor_nm < 8) motor_nm = 8; if (motor_nm > 25) motor_nm = 25; break;
+            case M_WEIGHT: rider_lb += 5 * d; if (rider_lb < 90) rider_lb = 90; if (rider_lb > 265) rider_lb = 265; break;
+            case M_GYRO: gyro = !gyro; break;
             case M_LEVEL: level += d; if (level < 0) level = 0; if (level > 14) level = 14; break;
 #endif
             case M_RESET: if (ok) { zoom = 1.0f; view_yaw = view_pitch = 0; } break;
@@ -570,10 +572,10 @@ int main(int argc, char **argv)
 #ifdef CAB_MANX
         if (pressed(VK_PRIOR) && level < 14) level++;   /* not up / down: the game's throttle and brake */
         if (pressed(VK_NEXT) && level > 0) level--;
-        if (pressed('7')) motor = "light";   /* not 1: the game's start */
-        if (pressed('8')) motor = "medium";
-        if (pressed('9')) motor = "heavy";
-        cabinet_set_motor(motor);
+        if (pressed('7') && motor_nm > 8) motor_nm--;   /* not 1: the game's start */
+        if (pressed('8') && motor_nm < 25) motor_nm++;
+        cabinet_set_motor_nm((float)motor_nm); cabinet_set_rider_kg(rider_lb * 0.45359237f); cabinet_set_gyro(gyro);
+        { float v = 0; if (scr_hd && scr_have) memcpy(&v, (const void *)&scr_hd[6], 4); cabinet_set_speed(v); }   /* the game's speed (src/main_win.c) */
         cabinet_command(locked ? 0x3d : (uint8_t)(0xff - (0x11 + level)));
 #endif
         {   /* every drawn frame (smooth, no waiting for a whole game frame): the input ramp as the port (0.07 per game
@@ -710,7 +712,10 @@ int main(int argc, char **argv)
             lab[M_PLAY] = "RECORDED SEQUENCE"; val[M_PLAY] = play ? "PLAYING" : "OFF";
 #ifdef CAB_MANX
             char lt[8]; snprintf(lt, sizeof lt, "%d", level);
-            lab[M_MOTOR] = "MOTOR"; val[M_MOTOR] = !strcmp(motor, "light") ? "LIGHT" : !strcmp(motor, "medium") ? "MEDIUM" : "HEAVY";
+            char mtx[16], wtx[16]; snprintf(mtx, sizeof mtx, "%d NM", motor_nm); snprintf(wtx, sizeof wtx, "%d LB", rider_lb);
+            lab[M_MOTOR] = "MOTOR TORQUE"; val[M_MOTOR] = mtx;
+            lab[M_WEIGHT] = "RIDER WEIGHT"; val[M_WEIGHT] = wtx;
+            lab[M_GYRO] = "GYRO"; val[M_GYRO] = gyro ? "ON" : "OFF";
             lab[M_LEVEL] = "MOTOR LEVEL"; val[M_LEVEL] = lt;
 #endif
             lab[M_RESET] = "RESET VIEW"; lab[M_CLOSE] = "CLOSE";
@@ -723,7 +728,9 @@ int main(int argc, char **argv)
             case M_LOCK: help = "The motor holds the bike centred, as in attract and at race end (L)"; break;
             case M_PLAY: help = "The game's recorded start sequence, as it showed it (P)"; break;
 #ifdef CAB_MANX
-            case M_MOTOR: help = "The motor's strength (7 / 8 / 9)"; break;
+            case M_MOTOR: help = "The most the motor holds against the lean, 8-25 N.m (7 / 8)"; break;
+            case M_WEIGHT: help = "The rider's weight: it tips the bike and pushes the motor round"; break;
+            case M_GYRO: help = "The wheels' gyroscopic pull at the game's speed (needs the game on the screen)"; break;
             case M_LEVEL: help = "The motor level the game sends in a race (Page Up / Page Down)"; break;
 #endif
             case M_RESET: help = "Enter: zoom 100%, the view turned back to the start"; break;
@@ -747,8 +754,8 @@ int main(int argc, char **argv)
         SwapBuffers(dc);
         char title[256];
 #ifdef CAB_MANX
-        snprintf(title, sizeof title, GAME "  stick %+.2f  lean %+.2f  tilt %+.1f deg  motor %s level %d%s  frame %d%s  screen %s  background %s",
-                 stick, lean, (bases && mr_nslide && !play ? shown_want : tilt[shown]) * 57.29578f, motor, level, locked ? "  LOCKED" : "", (int)hdr[1] + shown, play ? "  (recorded sequence)" : "",
+        snprintf(title, sizeof title, GAME "  stick %+.2f  lean %+.2f  tilt %+.1f deg  motor %d N.m level %d  rider %d lb%s%s  frame %d%s  screen %s  background %s",
+                 stick, lean, (bases && mr_nslide && !play ? shown_want : tilt[shown]) * 57.29578f, motor_nm, level, rider_lb, gyro ? "  GYRO" : "", locked ? "  LOCKED" : "", (int)hdr[1] + shown, play ? "  (recorded sequence)" : "",
                  !screen_on ? "off" : scr_have ? "game" : launched ? "starting the game" : "waiting for the game", bg_name[bg_i]);
 #else
         snprintf(title, sizeof title, GAME "  stick %+.2f  lean %+.2f  tilt %+.1f deg%s  frame %d%s  screen %s  background %s",

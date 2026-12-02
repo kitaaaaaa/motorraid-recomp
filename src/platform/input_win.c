@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <math.h>
+#include <string.h>
 #include "input_win.h"
 #include "../board/m2io.h"
 
@@ -121,7 +122,10 @@ void input_update(HWND window)
     last = now;
     if (dt > 0.1f) dt = 0.1f;
 #if defined(M2_MANX) && defined(M2_DX)   /* Manx TT DX: the motorised Deluxe bike (src/board/cabinet.c) */
-    { extern float cabinet_step(float stick, float dt), cabinet_rumble(void);
+    { extern float cabinet_step(float stick, float dt), cabinet_rumble(void); extern void cabinet_set_speed(float ms);
+      extern uint8_t *input_workram(void);
+      float v; memcpy(&v, input_workram() + (0x578a3cu - 0x500000u), 4);   /* the player's bike speed, m/s (bike 0 + 0x1C) */
+      cabinet_set_speed(v);
       blean = cabinet_step(lean, dt); (void)bvel; input_rumble = cabinet_rumble(); }
 #else
     {

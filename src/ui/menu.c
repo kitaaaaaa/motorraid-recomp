@@ -142,6 +142,16 @@ enum { WIDE_N = 4 };
 static int g_wide, g_res = 1;
 static float g_aspect;   /* the shape in use (a --aspect value may be none of kAspect: g_wide = WIDE_N) */   /* graphics: dither 0 off, 1 original, 2 scaled; texture filter 0 off, 1 on */
 
+#if defined(M2_MANX) && defined(M2_DX)   /* the cabinet bike (src/board/cabinet.c) */
+void cabinet_set_motor_nm(float nm), cabinet_load_motor_nm(float nm), cabinet_set_rider_kg(float kg), cabinet_set_gyro(int on);
+float cabinet_motor_nm(void), cabinet_rider_kg(void); int cabinet_gyro(void);
+enum { MOTOR_MIN = 8, MOTOR_N = 18, LB_MIN = 90, LB_STEP = 5, LB_N = 36 };   /* 8-25 N.m; 90-265 lb */
+static int rider_lb = 145;
+static char kMotorText[MOTOR_N][8], kWeightText[LB_N][8];
+static const char *kMotorNm[MOTOR_N], *kWeight[LB_N];
+#endif
+uint8_t *input_workram(void) { return m2.workram; }
+
 static void port_save(void)
 {
     FILE *f = fopen(port_ini, "w");
@@ -157,6 +167,10 @@ static void port_save(void)
             m2_segal_unlocked, m2_alt_color, m2_max_detail, m2_inf_draw, g_dither, g_filter, m2geo_shallow_fill, m2geo_smooth_shading,
             g_wide < WIDE_N ? g_wide : 0, g_res, m2_onboard_rider, m2geo_head_tilt, m2geo_head_smooth,
             music_manx, map);
+#if defined(M2_MANX) && defined(M2_DX)
+    fprintf(f, "# cabinet bike: motor torque cap (N.m, 8-25), rider weight (lb), gyroscopic centring (0 off, 1 on)\n"
+            "motor_nm=%d\nrider_lb=%d\ngyro=%d\n", (int)(cabinet_motor_nm() + 0.5f), rider_lb, cabinet_gyro());
+#endif
     fclose(f);
 }
 
@@ -170,6 +184,11 @@ void menu_init(const char *path)
     while (fgets(line, sizeof line, f))
         if (!strncmp(line, "music_map=", 10)) music_parse_map(line + 10);
         else if (sscanf(line, "manx_music=%d", &v) == 1) music_manx = v != 0;
+#if defined(M2_MANX) && defined(M2_DX)
+        else if (sscanf(line, "motor_nm=%d", &v) == 1) cabinet_load_motor_nm((float)v);
+        else if (sscanf(line, "rider_lb=%d", &v) == 1) { if (v >= LB_MIN && v < LB_MIN + LB_N * LB_STEP) rider_lb = v / LB_STEP * LB_STEP; }
+        else if (sscanf(line, "gyro=%d", &v) == 1) cabinet_set_gyro(v != 0);
+#endif
         else if (sscanf(line, "segal_unlocked=%d", &v) == 1) m2_segal_unlocked = v != 0;
         else if (sscanf(line, "alt_color=%d", &v) == 1) m2_alt_color = v != 0;
         else if (sscanf(line, "max_detail=%d", &v) == 1) m2_max_detail = v != 0;
@@ -185,6 +204,9 @@ void menu_init(const char *path)
         else if (sscanf(line, "resolution=%d", &v) == 1) g_res = v < 0 || v > 8 ? 1 : v;
     fclose(f);
     m2video_options(g_dither, g_filter);
+#if defined(M2_MANX) && defined(M2_DX)
+    cabinet_set_rider_kg((float)rider_lb * 0.45359237f);
+#endif
 }
 
 /* frame width for a shape, as --aspect always did: the 4:3 picture plus extra at the sides */
@@ -253,7 +275,7 @@ static const char *kMxColor[] = { "RED (No.1)", "BLUE (No.2)", "YELLOW (No.3)", 
 static char kRaceText[22][12];
 static const char *kRace[22];
 
-enum { I_REC, I_MX, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_SHADING, I_WIDE, I_RES, I_MUSIC, I_ONBOARD, I_TILT, I_SMOOTH, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE };
+enum { I_REC, I_MX, I_FREEPLAY, I_SEGAL, I_COLOR, I_DETAIL, I_DRAW, I_DITHER, I_FILTER, I_SHALLOW, I_SHADING, I_WIDE, I_RES, I_MUSIC, I_ONBOARD, I_TILT, I_SMOOTH, I_GRAPHICS, I_BACK, I_DEFAULTS, I_CLOSE, I_MOTOR, I_WEIGHT, I_GYRO, I_SIM };
 typedef struct { const char *label, *help; int kind, rec, n; const char **names; } Item;
 static const Item kItems[] = {
 #ifdef M2_MANX   /* Manx TT: its test menu's GAME ASSIGNMENTS (not cabinet or link type: the build sets the cabinet) */
@@ -269,6 +291,9 @@ static const Item kItems[] = {
     { "BIKE COLOR", "Test menu: BIKE COLOR (No.)", I_MX, MX_COLOR, 8, kMxColor },
     { "START SWITCH OP.", "Test menu: START SWITCH OP. (an item the arcade's test menu hides)", I_MX, MX_START, 2, kOnOff },
     { "FREE PLAY", "Start without coins", I_FREEPLAY, 0, 2, kOnOff },
+#ifdef M2_DX
+    { "SIMULATION VALUES", "Cabinet bike: motor torque, rider weight and gyro stabilization", I_SIM, 0, 0, NULL },
+#endif
     { "GRAPHICS", "Detail, draw distance, dither and texture filtering", I_GRAPHICS, 0, 0, NULL },
     { "RESTORE DEFAULTS", "Factory settings for the game options above (not graphics)", I_DEFAULTS, 0, 0, NULL },
     { "CLOSE", "Back to the game", I_CLOSE, 0, 0, NULL },
@@ -308,6 +333,15 @@ static const Item kGfx[] = {
     { "BACK", "Back to the settings", I_BACK, 0, 0, NULL },
 };
 enum { NGFX = sizeof kGfx / sizeof kGfx[0] };
+#if defined(M2_MANX) && defined(M2_DX)
+static const Item kSim[] = {
+    { "MOTOR TORQUE", "Cabinet bike: the most the motor holds against your lean (a long push beats it)", I_MOTOR, 0, MOTOR_N, kMotorNm },
+    { "RIDER WEIGHT", "Cabinet bike: your weight, which tips the bike and lets you push the motor round", I_WEIGHT, 0, LB_N, kWeight },
+    { "GYRO STABILIZATION", "Cabinet bike: the wheels' gyroscopic pull upright and steadying at the game's speed", I_GYRO, 0, 2, kOnOff },
+    { "BACK", "Back to the settings", I_BACK, 0, 0, NULL },
+};
+enum { NSIM = sizeof kSim / sizeof kSim[0] };
+#endif
 
 static int item_get(const Item *it)
 {
@@ -333,6 +367,11 @@ static int item_get(const Item *it)
     case I_ONBOARD: return m2_onboard_rider;
     case I_TILT: return m2geo_head_tilt / 5;
     case I_SMOOTH: return m2geo_head_smooth;
+#if defined(M2_MANX) && defined(M2_DX)
+    case I_MOTOR: return (int)(cabinet_motor_nm() + 0.5f) - MOTOR_MIN;
+    case I_WEIGHT: return (rider_lb - LB_MIN) / LB_STEP;
+    case I_GYRO: return cabinet_gyro();
+#endif
     }
     return 0;
 }
@@ -361,6 +400,11 @@ static void item_set(const Item *it, int v)
     case I_TILT: m2geo_head_tilt = v * 5; port_save(); break;
     case I_SMOOTH: m2geo_head_smooth = v; port_save(); break;
     case I_ONBOARD: m2_onboard_rider = v; m2geo_head_cam = v == 2; port_save(); break;
+#if defined(M2_MANX) && defined(M2_DX)
+    case I_MOTOR: cabinet_set_motor_nm((float)(MOTOR_MIN + v)); port_save(); break;
+    case I_WEIGHT: rider_lb = LB_MIN + v * LB_STEP; cabinet_set_rider_kg((float)rider_lb * 0.45359237f); port_save(); break;
+    case I_GYRO: cabinet_set_gyro(v); port_save(); break;
+#endif
     }
 }
 
@@ -490,6 +534,10 @@ static int gfx_init(void)
         else snprintf(kRaceText[i], sizeof kRaceText[i], i == 2 ? "%d LAP" : "%d LAPS", i - 1);
         kRace[i] = kRaceText[i];
     }
+#if defined(M2_MANX) && defined(M2_DX)
+    for (int i = 0; i < MOTOR_N; i++) { snprintf(kMotorText[i], sizeof kMotorText[i], "%d NM", MOTOR_MIN + i); kMotorNm[i] = kMotorText[i]; }
+    for (int i = 0; i < LB_N; i++) { snprintf(kWeightText[i], sizeof kWeightText[i], "%d LB", LB_MIN + i * LB_STEP); kWeight[i] = kWeightText[i]; }
+#endif
     G.ok = 1;
     return 1;
 }
@@ -578,7 +626,7 @@ static void draw_menu(int w, int h, const Item *items, int n, const char *title,
         } else if (i < n - 1) rect(px0 + 40 * s, y + row - 4 * s, px1 - 40 * s, y + row - 3 * s, line);
         float ty = y + (row - 6 * s - fs) / 2 - 2 * s;
         text_shadow(px0 + 56 * s, ty, it->label, fs, on ? white : grey);
-        if (it->kind == I_GRAPHICS) text_shadow(px1 - 78 * s, ty, ">", fs, on ? white : grey);
+        if (it->kind == I_GRAPHICS || it->kind == I_SIM) text_shadow(px1 - 78 * s, ty, ">", fs, on ? white : grey);
         if (it->n) {
             const char *v = it->names[item_get(it)];
             float vw = text_w(v, fs), vx = px1 - 90 * s - vw;
@@ -592,7 +640,7 @@ static void draw_menu(int w, int h, const Item *items, int n, const char *title,
     /* help line */
     rect(px0, py1 - 62 * s, px1, py1 - 60 * s, line);
     text(px0 + 40 * s, py1 - 50 * s, items[sel].help, 22 * s, grey);
-    const char *keys = items == kGfx ? "UP/DOWN  LEFT/RIGHT  ESC: BACK  F1: CLOSE" : "UP/DOWN  LEFT/RIGHT  F1 OR ESC: CLOSE";
+    const char *keys = items != kItems ? "UP/DOWN  LEFT/RIGHT  ESC: BACK  F1: CLOSE" : "UP/DOWN  LEFT/RIGHT  F1 OR ESC: CLOSE";
     text(px1 - 40 * s - text_w(keys, 18 * s), py1 - 24 * s, keys, 18 * s, grey);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -653,12 +701,16 @@ void menu_poll(HWND hwnd, HDC dc, void (*redraw)(int w, int h))
                 if (it->kind == I_DEFAULTS) defaults();
                 else if (it->kind == I_CLOSE) open = 0;
                 else if (it->kind == I_GRAPHICS) { items = kGfx; n = NGFX; sel = 0; p = 0; }
+#if defined(M2_MANX) && defined(M2_DX)
+                else if (it->kind == I_SIM) { items = kSim; n = NSIM; sel = 0; p = 0; }
+#endif
                 else if (it->kind == I_BACK) p = NAV_BACK;
                 else if (it->n) { item_set(it, (item_get(it) + 1) % it->n); if (it->kind == I_WIDE) video_window(hwnd); }
             }
-            if ((p & NAV_BACK) && items == kGfx) {
+            if ((p & NAV_BACK) && items != kItems) {   /* back to the settings, on the submenu's own entry */
+                int from = items == kGfx ? I_GRAPHICS : I_SIM;
                 items = kItems; n = NITEMS;
-                for (sel = 0; kItems[sel].kind != I_GRAPHICS; sel++) {}
+                for (sel = 0; kItems[sel].kind != from; sel++) {}
             } else if (p & (NAV_MENU | NAV_BACK)) open = 0;
         }
         RECT r;
@@ -666,7 +718,7 @@ void menu_poll(HWND hwnd, HDC dc, void (*redraw)(int w, int h))
         int w = r.right - r.left, h = r.bottom - r.top;
         redraw(w, h);
         QueryPerformanceCounter(&now);
-        if (open) draw_menu(w, h, items, n, items == kGfx ? "GRAPHICS" : "SETTINGS", sel, (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart);
+        if (open) draw_menu(w, h, items, n, items == kGfx ? "GRAPHICS" : items != kItems ? "SIMULATION" : "SETTINGS", sel, (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart);
         { extern void cabscreen_publish_window(int w, int h); cabscreen_publish_window(w, h); }   /* a DX cabinet visualizer's screen */
         SwapBuffers(dc);
         Sleep(15);

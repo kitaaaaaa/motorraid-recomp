@@ -210,7 +210,7 @@ static void script_inputs(void)
 /* DX cabinet visualizer (work/export/dx_cabinet/visualizer): while one is open it holds the shared memory
  * "Local\M2CabScreen_<tag>" and writes its tick count there; each frame then goes there at native size for the
  * cabinet model's screen. Layout: u32 sequence (odd while writing), width, height, process id, visualizer tick, then
- * bottom-up BGRA rows. Word 5: the visualizer's window, whose focus counts as this game's (src/platform/input_win.c). --hidden starts the game with no window shown (the visualizer's own copy). */
+ * bottom-up BGRA rows. Word 6: the player's bike speed (float, m/s). Word 5: the visualizer's window, whose focus counts as this game's (src/platform/input_win.c). --hidden starts the game with no window shown (the visualizer's own copy). */
 static int hidden;
 #define CABSCREEN_BYTES (32 + 2048 * 384 * 4)
 static HWND cabscreen_input;   /* the visualizer's window (header word 5): this game takes input while it has focus */
@@ -263,6 +263,7 @@ static void cabscreen_publish(void)
     hd[0] = seq;
     MemoryBarrier();
     if (m2video_native_frame(view + 32, CABSCREEN_BYTES - 32, &w, &h)) { hd[1] = (uint32_t)w; hd[2] = (uint32_t)h; hd[3] = GetCurrentProcessId(); }
+    memcpy((void *)&hd[6], m2.workram + (0x578a3cu - 0x500000u), 4);   /* word 6: the player's bike speed (float, m/s), for the gyro */
     MemoryBarrier();
     hd[0] = seq + 1;
 }
